@@ -475,6 +475,72 @@ class WordPressExtractor:
                 slugs.add(slug)
         return list(slugs)
 
+    # Changeset de plugin sem o slug na URL: plugins.trac.wordpress.org/changeset/<num>[/]
+    BARE_CHANGESET_RE = re.compile(
+        r"plugins\.trac\.wordpress\.org/changeset/(\d+)/?(?:[?#]|$)", re.IGNORECASE
+    )
+    SVN_URL = "https://plugins.svn.wordpress.org/"
+    SVN_LOG_REPORT = (
+        '<?xml version="1.0"?><S:log-report xmlns:S="svn:">'
+        "<S:start-revision>{rev}</S:start-revision><S:end-revision>{rev}</S:end-revision>"
+        "<S:limit>1</S:limit><S:discover-changed-paths/><S:path></S:path></S:log-report>"
+    )
+    # 1º caminho alterado da revisão: /<slug>/trunk/... ; exige o '/' ou '<' seguinte
+    # para não casar um slug cortado no fim de um chunk.
+    SVN_PATH_RE = re.compile(
+        rb"<S:(?:added|modified|deleted|replaced)-path[^>]*>/([^/<]+)[/<]"
+    )
+
+    @staticmethod
+    def extractBareChangesetRevisions(references: list) -> list[str]:
+        """Revisões de changesets de plugin cujas URLs não trazem o slug."""
+        revisions = []
+        for ref in references:
+            url = ref.get("url", "") if isinstance(ref, dict) else ""
+            match = WordPressExtractor.BARE_CHANGESET_RE.search(url)
+            if match and match.group(1) not in revisions:
+                revisions.append(match.group(1))
+        return revisions
+
+    @staticmethod
+    @lru_cache(maxsize=4096)
+    def resolveSlugFromRevision(revision: str) -> str | None:
+        """
+        Descobre o slug do plugin de uma revisão do SVN de plugins (o número do
+        changeset do Trac é a própria revisão). O Trac bloqueia acesso automatizado
+        (403), então consultamos o SVN via REPORT (log da revisão com os caminhos
+        alterados). A resposta pode ter centenas de KB quando o autor sobe uma tag
+        inteira, por isso lemos em stream e paramos no primeiro caminho.
+        """
+        if HTTP_SESSION is None:
+            return None
+        try:
+            with HTTP_SESSION.request(
+                "REPORT",
+                WordPressExtractor.SVN_URL,
+                data=WordPressExtractor.SVN_LOG_REPORT.format(rev=revision),
+                # O SVN responde 403 a UAs com "bot" e ao padrão do python-requests
+                headers={
+                    "Content-Type": "text/xml",
+                    "User-Agent": "SunCVE/1.0 (+https://github.com/sunsecrn/suncve)",
+                },
+                stream=True,
+                timeout=30,
+            ) as response:
+                if response.status_code != 200:
+                    return None
+                buffer = b""
+                for chunk in response.iter_content(chunk_size=4096):
+                    buffer += chunk
+                    match = WordPressExtractor.SVN_PATH_RE.search(buffer)
+                    if match:
+                        return WordPressExtractor._cleanSlug(
+                            match.group(1).decode("utf-8", "ignore")
+                        )
+        except REQUEST_EXCEPTION as e:
+            print(f"[WARN] wordpress: failed to resolve changeset {revision}: {e}")
+        return None
+
 
 class GitHubRepositoryVerifier:
     """
@@ -1251,8 +1317,12 @@ class databaseSQLite:
         delta, então CVEs antigos nunca seriam classificados. Aqui varremos as
         referências já gravadas (cves.list_references), extraímos o slug do plugin
         e criamos o repositório sintético + o vínculo em cve_repositories. Também
-        alimentamos list_commit com os changesets do Trac. Tudo sem rede e
-        idempotente (INSERT OR IGNORE).
+        alimentamos list_commit com os changesets do Trac. Idempotente (INSERT OR
+        IGNORE).
+
+        Quando a única pista é um changeset sem slug (changeset/<num>/), o slug é
+        resolvido pelo SVN de plugins. O próprio vínculo em cve_repositories serve
+        de cache: CVEs que já têm um plugin ligado não voltam a consultar a rede.
 
         Returns:
             Quantidade de CVEs classificadas como WordPress.
@@ -1264,6 +1334,7 @@ class databaseSQLite:
         )
         rows = self.cursor.fetchall()
         classified = 0
+        resolved = 0  # CVEs que precisaram consultar o SVN nesta execução
         for cve_id, refs_json, commit_json in rows:
             try:
                 references = json.loads(refs_json) if refs_json else []
@@ -1271,8 +1342,22 @@ class databaseSQLite:
                 continue
 
             slugs = WordPressExtractor.extractFromReferences(references)
+            # Slugs vindos de um changeset sem slug na URL: o changeset é o fix do plugin
+            changeset_slugs: set[str] = set()
             if not slugs:
-                continue
+                revisions = WordPressExtractor.extractBareChangesetRevisions(references)
+                if not revisions:
+                    continue
+                changeset_slugs = self._wordpressSlugsLinkedTo(cve_id)
+                if not changeset_slugs:
+                    for revision in revisions:
+                        slug = WordPressExtractor.resolveSlugFromRevision(revision)
+                        if slug:
+                            changeset_slugs.add(slug)
+                    resolved += 1
+                if not changeset_slugs:
+                    continue
+                slugs = list(changeset_slugs)
 
             # Changesets do Trac viram "commits" de fix; mescla com os existentes.
             try:
@@ -1298,7 +1383,8 @@ class databaseSQLite:
                 fullpath = WordPressExtractor.fullpathFromSlug(slug)
                 relation = (
                     "fix_commit"
-                    if (
+                    if slug in changeset_slugs
+                    or (
                         "trac.wordpress.org/changeset" in commit_blob
                         and slug in commit_blob
                     )
@@ -1316,7 +1402,21 @@ class databaseSQLite:
                 print(f"[INFO] wordpress: classified {classified} CVEs so far...")
 
         self.conn.commit()
+        if resolved:
+            print(
+                f"[INFO] wordpress: queried plugins SVN for {resolved} CVEs with slugless changesets"
+            )
         return classified
+
+    def _wordpressSlugsLinkedTo(self, cve_id: str) -> set[str]:
+        """Slugs dos plugins WordPress já ligados à CVE em cve_repositories."""
+        prefix = WordPressExtractor.FULLPATH_PREFIX
+        self.cursor.execute(
+            "SELECT repository_fullpath FROM cve_repositories "
+            "WHERE cve_id = ? AND repository_fullpath LIKE ?",
+            (cve_id, f"{prefix}%"),
+        )
+        return {row[0][len(prefix) :] for row in self.cursor.fetchall()}
 
     def getPendingRepositories(self, limit: int = 100) -> list[str]:
         """
