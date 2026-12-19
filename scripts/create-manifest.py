@@ -1616,6 +1616,11 @@ class databaseSQLite:
         """,
             (url, has_exploit, datetime.now(timezone.utc).isoformat()),
         )
+        # Commit imediato: cada verificação é uma requisição de rede (às vezes
+        # minutos, com 429 + Retry-After). Uma interrupção não deve descartar
+        # esse trabalho. É seguro: complementCVE roda antes de qualquer escrita
+        # do CVE corrente, então nunca persiste um CVE pela metade.
+        self.conn.commit()
 
     def getNpmRepoFromCache(self, name: str) -> tuple[bool, str | None]:
         """
