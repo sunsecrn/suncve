@@ -2348,7 +2348,7 @@ class CVElistV5:
             - updated_at: data de atualização
         """
         url = "https://api.github.com/repos/CVEProject/cvelistV5/releases/latest"
-        response = http_get(url)
+        response = http_get(url, headers=_github_api_headers())
         response.raise_for_status()
 
         release_data = response.json()
@@ -2376,7 +2376,7 @@ class CVElistV5:
                     f"https://api.github.com/repos/CVEProject/cvelistV5/releases"
                     f"?per_page={per_page}&page={page}"
                 )
-                page_response = http_get(page_url)
+                page_response = http_get(page_url, headers=_github_api_headers())
                 page_response.raise_for_status()
                 releases = page_response.json()
                 if not releases:
@@ -2427,7 +2427,7 @@ class CVElistV5:
             url = f"https://api.github.com/repos/CVEProject/cvelistV5/releases?per_page={per_page}&page={page}"
             print(f"[DEBUG] Fetching releases page {page}...")
 
-            response = http_get(url)
+            response = http_get(url, headers=_github_api_headers())
             response.raise_for_status()
 
             releases = response.json()
@@ -2488,7 +2488,7 @@ class CVElistV5:
 
         while len(deltas) < max_deltas:
             url = f"https://api.github.com/repos/CVEProject/cvelistV5/releases?per_page={per_page}&page={page}"
-            response = http_get(url)
+            response = http_get(url, headers=_github_api_headers())
             response.raise_for_status()
             releases = response.json()
             if not releases:
