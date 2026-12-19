@@ -53,5 +53,6 @@ public/db/
 # local snapshot pipeline artifacts
 data/
 snapshot-*.tar.gz
+.venv-db/
 
 */__pycache__/*

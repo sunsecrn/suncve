@@ -115,6 +115,31 @@ chamada à **Git Trees API** do repositório `projectdiscovery/nuclei-templates`
 (sem clonar/baixar templates), guardando o link em `cves.list_nuclei`. Templates
 da **Wordfence** entram na mesma lista, marcados com `source: "wordfence"`.
 
+### Snapshot manual (local)
+
+Quando o `db-snapshots.yml` não cabe no limite de 6h do GitHub Actions (por
+exemplo, depois de muitos dias parado, com centenas de deltas do cvelistV5 em
+atraso), o mesmo pipeline pode rodar localmente e publicar o resultado no
+release `db-snapshots`:
+
+```bash
+bash scripts/manual-db-snapshot.sh --pause-schedule
+```
+
+Requer `gh` autenticado (`gh auth login`), `python3`, `git`, `tar`, `curl` e
+`jq`. O script cria o venv `.venv-db/`, baixa o snapshot mais recente do
+release e roda os mesmos passos do workflow. Em seguida valida o banco (mínimo
+de 1000 CVEs, ajustável com `MIN_CVE_COUNT`), envia o novo snapshot, mantém os
+3 mais recentes e dispara o `deploy.yml`.
+
+- `--pause-schedule` desativa o `db-snapshots.yml` durante a execução e só o
+  reativa quando tudo termina com sucesso.
+- **Retomada:** se a execução for interrompida, rode o mesmo comando de novo. O
+  script continua do `data/source.sqlite` local e pula os passos já concluídos
+  (marcadores em `data/.local-run/state/`). Para recomeçar do zero, use `--fresh`.
+- **Logs:** `data/.local-run/logs/run-<UTC>.log`.
+- Outras opções: `--advisories-full` e `--batch-size N`.
+
 ## Estrutura do Projeto
 
 ```
