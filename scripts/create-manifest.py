@@ -3316,6 +3316,10 @@ class findExploits:
     GITHUB_PATH = "github.com/"  # Para arquivos .md, .txt, etc no GitHub
     PACKETSTORM_EXPLOITS = ["packetstormsecurity.com/", "packetstorm.news/"]
     HACKERONE_EXPLOITS = "hackerone.com/reports/"
+    # Tasks do Phabricator da Wikimedia (https://phabricator.wikimedia.org/T<n>)
+    # descrevem o bug com reprodução; tratadas como exploit sem requisição
+    # (o host responde 429 em lote e travava a ingestão por horas).
+    PHABRICATOR_WIKIMEDIA_EXPLOITS = re.compile(r"phabricator\.wikimedia\.org/t\d+")
     # Palavras-chave para identificar exploits (devem estar isoladas)
     EXPLOIT_KEYWORDS = [
         "poc",
@@ -3344,6 +3348,7 @@ class findExploits:
     DENYLIST_URLS = [
         "plugins.trac.wordpress.org/",  # código-fonte de plugins WP (arquivo vulnerável / patch), nunca exploit
         "plugins.svn.wordpress.org/",  # repositório SVN bruto de plugins WP, nunca exploit
+        "gerrit.wikimedia.org/",  # code review da Wikimedia (patch de correção), nunca exploit
         "zerodayinitiative.com/",
         "snyk.io/",
         "chromium.org/",
@@ -3658,7 +3663,11 @@ class findExploits:
         Direciona para a função de verificação apropriada baseado na URL.
         """
         url_lower = url.lower()
-        if self.EXPLOITDB_EXPLOITS in url_lower or self.MEDIUM_EXPLOITS in url_lower:
+        if (
+            self.EXPLOITDB_EXPLOITS in url_lower
+            or self.MEDIUM_EXPLOITS in url_lower
+            or self.PHABRICATOR_WIKIMEDIA_EXPLOITS.search(url_lower)
+        ):
             return True
         elif (
             self.HUNTR_EXPLOITS in url_lower or self.HUNTR_EXPLOITS_LEGACY in url_lower
