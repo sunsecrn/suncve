@@ -19,7 +19,7 @@ from functools import lru_cache
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Iterable
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 try:
     import requests
@@ -48,6 +48,7 @@ import sys as _sys
 _sys.path.insert(0, str(Path(__file__).resolve().parent))
 import version_data as vd  # noqa: E402
 from cvelist_versions import parse_cvelist_version_ranges  # noqa: E402
+import osv_versions  # noqa: E402
 
 
 def derive_cve_title(raw_title: str | None, description: str | None) -> str:
@@ -427,10 +428,18 @@ class WordPressExtractor:
 
     # fullpath sintético usado na tabela repositories
     FULLPATH_PREFIX = "wordpress.org/plugins/"
+    # Temas (vêm do OSV, WordPress:Theme). Mesmo ecosystem 'wordpress'; o passo
+    # 'wordpress' só enriquece os plugins (filtra por FULLPATH_PREFIX).
+    THEME_PREFIX = "wordpress.org/themes/"
 
     @staticmethod
-    def fullpathFromSlug(slug: str) -> str:
-        return f"{WordPressExtractor.FULLPATH_PREFIX}{slug}"
+    def fullpathFromSlug(slug: str, kind: str = "plugins") -> str:
+        prefix = (
+            WordPressExtractor.THEME_PREFIX
+            if kind == "themes"
+            else WordPressExtractor.FULLPATH_PREFIX
+        )
+        return f"{prefix}{slug}"
 
     @staticmethod
     def _cleanSlug(slug: str | None) -> str | None:
@@ -1324,9 +1333,9 @@ class databaseSQLite:
         except sqlite3.Error as e:
             print(f"[WARN] Failed to insert repository {fullpath}: {e}")
 
-    def insertWordpressRepository(self, slug: str) -> None:
+    def insertWordpressRepository(self, slug: str, kind: str = "plugins") -> None:
         """
-        Insere um plugin WordPress como repositório sintético.
+        Insere um plugin (ou tema, kind="themes") WordPress como repositório sintético.
 
         Marca is_exists=1 e ecosystem='wordpress' para que não seja verificado via
         GraphQL do GitHub. Métricas (active_installs/downloaded) são preenchidas pelo
@@ -1338,10 +1347,10 @@ class databaseSQLite:
             INSERT OR IGNORE INTO repositories (fullpath, is_exists, ecosystem, name)
             VALUES (?, 1, 'wordpress', ?)
             """,
-                (WordPressExtractor.fullpathFromSlug(slug), slug),
+                (WordPressExtractor.fullpathFromSlug(slug, kind), slug),
             )
         except sqlite3.Error as e:
-            print(f"[WARN] Failed to insert wordpress plugin {slug}: {e}")
+            print(f"[WARN] Failed to insert wordpress {kind} {slug}: {e}")
 
     def backfillWordpressClassification(self) -> int:
         """
@@ -2212,6 +2221,7 @@ class databaseSQLite:
         ranges: list[dict] | None = None,
         compares: list[dict] | None = None,
         replace_sources: Iterable[str] | None = None,
+        replace_source_prefix: str | None = None,
     ) -> bool:
         """
         Único ponto de escrita de list_version_ranges / list_version_compare e dos
@@ -2220,7 +2230,9 @@ class databaseSQLite:
         Mescla os itens novos com os já gravados (dedup + ordem estável) e recalcula
         os exists_*. Com `replace_sources`, os ranges já gravados dessas fontes são
         removidos antes (ex.: o CVE List republicou o CVE com faixas corrigidas);
-        os de outras fontes ficam. Itens novos inválidos levantam ValueError:
+        os de outras fontes ficam. `replace_source_prefix` faz o mesmo para todas as
+        fontes que começam com o prefixo (ex.: "osv-", lista aberta da Fase 2).
+        Itens novos inválidos levantam ValueError:
         construa-os com vd.make_range / vd.make_compare. Retorna False se o CVE
         não existir.
         """
@@ -2231,9 +2243,17 @@ class databaseSQLite:
 
         stored_ranges = self._validVersionItems(current_ranges, vd.coerce_range)
         kept_ranges = stored_ranges
-        if replace_sources:
-            drop = set(replace_sources)
-            kept_ranges = [r for r in stored_ranges if r["source"] not in drop]
+        if replace_sources or replace_source_prefix:
+            drop = set(replace_sources or ())
+            kept_ranges = [
+                r
+                for r in stored_ranges
+                if r["source"] not in drop
+                and not (
+                    replace_source_prefix
+                    and r["source"].startswith(replace_source_prefix)
+                )
+            ]
         merged_ranges = vd.merge_ranges(kept_ranges, ranges)
         stored_compares = self._validVersionItems(current_compares, vd.coerce_compare)
         merged_compares = vd.merge_compares(stored_compares, compares)
@@ -5799,6 +5819,233 @@ class OsvNpmPackages:
         )
 
 
+class OsvVersions:
+    """
+    Fase 2: lê o OSV (osv.dev) por ecossistema e, para os CVEs que já estão no banco:
+
+    1. grava as faixas de versão em list_version_ranges (fontes osv-*, regras em
+       scripts/osv_versions.py), substituindo a cada execução todos os itens osv-*;
+    2. liga as CVEs aos repositórios GitHub das faixas GIT (relation_type 'osv-git';
+       repo novo fica is_exists NULL para o passo 'repos' verificar);
+    3. liga as CVEs aos plugins e temas WordPress pelo slug (relation_type 'package').
+
+    Lê os zips inteiros a cada execução (não é incremental) e é idempotente. Se algum
+    zip não puder ser baixado ou aberto, as faixas não são atualizadas nesta execução
+    (trocar os itens osv-* sem um ecossistema apagaria os dele); os vínculos, que só
+    acrescentam, são gravados mesmo assim.
+    """
+
+    PROJECT_ROOT = Path(__file__).parent.parent.absolute()
+    DATA_DIR = PROJECT_ROOT / "data"
+    SOURCE_NAME = "osv-versions"
+    BASE_URL = "https://osv-vulnerabilities.storage.googleapis.com"
+    RELATION_GIT = "osv-git"
+    RELATION_WORDPRESS = "package"
+    COMMIT_EVERY = 5000
+
+    def run(self, db: "databaseSQLite", osv_dir: Path | None = None) -> None:
+        from collections import Counter, defaultdict
+
+        db.createTable()
+        started = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        known = {row[0] for row in db.cursor.execute("SELECT cve_id FROM cves")}
+        before = self._counts(db)
+
+        acc_ranges: dict[str, list[dict]] = defaultdict(list)
+        acc_repos: dict[str, set[str]] = defaultdict(set)
+        acc_wp: dict[str, set[tuple[str, str]]] = defaultdict(set)
+        skipped: Counter = Counter()
+        seen_ids: set[str] = set()
+        complete = True
+
+        work_dir = None
+        if osv_dir is None:
+            self.DATA_DIR.mkdir(parents=True, exist_ok=True)
+            work_dir = Path(tempfile.mkdtemp(prefix="osv-versions-", dir=self.DATA_DIR))
+        try:
+            for eco in osv_versions.OSV_ECOSYSTEMS:
+                path = self._zipFor(eco, osv_dir, work_dir)
+                if path is None:
+                    complete = False
+                    continue
+                records = 0
+                try:
+                    with zipfile.ZipFile(path) as zf:
+                        for name in zf.namelist():
+                            if not name.endswith(".json"):
+                                continue
+                            try:
+                                data = json.loads(zf.read(name))
+                            except (ValueError, KeyError, OSError):
+                                skipped["json invalido"] += 1
+                                continue
+                            rid = data.get("id") if isinstance(data, dict) else None
+                            if isinstance(rid, str):
+                                if rid in seen_ids:
+                                    continue  # mesmo registro em outro zip
+                                seen_ids.add(rid)
+                            rec = osv_versions.parse_osv_record(data)
+                            records += 1
+                            skipped.update(rec.skipped)
+                            for cve_id in rec.cve_ids:
+                                if cve_id not in known:
+                                    continue
+                                if rec.ranges:
+                                    acc_ranges[cve_id].extend(rec.ranges)
+                                if rec.github_repos:
+                                    acc_repos[cve_id].update(rec.github_repos)
+                                if rec.wordpress:
+                                    acc_wp[cve_id].update(rec.wordpress)
+                except (zipfile.BadZipFile, OSError) as e:
+                    print(f"[WARN] osv-versions: zip inválido {path}: {e}")
+                    complete = False
+                finally:
+                    if work_dir is not None:
+                        path.unlink(missing_ok=True)
+                print(f"[INFO] osv-versions: {eco}: {records} registros lidos")
+        finally:
+            if work_dir is not None:
+                shutil.rmtree(work_dir, ignore_errors=True)
+
+        written = self._writeRanges(db, acc_ranges) if complete else Counter()
+        if not complete:
+            print(
+                "[WARN] osv-versions: faltou algum ecossistema; faixas osv-* NÃO "
+                "atualizadas nesta execução (só os vínculos)"
+            )
+        self._linkRepositories(db, acc_repos)
+        self._linkWordpress(db, acc_wp)
+        db.conn.commit()
+
+        db.updateSource(
+            source_name=self.SOURCE_NAME,
+            last_verified=started,
+            last_updated=started,
+            last_release_file="completo" if complete else "parcial",
+            base_release_file="completo" if complete else "parcial",
+        )
+        self._report(before, self._counts(db), written, skipped, len(seen_ids))
+
+    def _zipFor(self, eco: str, osv_dir: Path | None, work_dir: Path | None) -> Path | None:
+        if osv_dir is not None:
+            path = Path(osv_dir) / f"{eco}.zip"
+            if not path.is_file():
+                print(f"[WARN] osv-versions: {path} não existe; ecossistema {eco} pulado")
+                return None
+            return path
+        url = f"{self.BASE_URL}/{quote(eco)}/all.zip"
+        dest = work_dir / f"{eco}.zip"
+        for attempt in (1, 2):
+            try:
+                print(f"[INFO] osv-versions: baixando {url} ...")
+                return download_to(url, dest)
+            except Exception as e:  # rede: tenta de novo uma vez, depois desiste
+                print(f"[WARN] osv-versions: falha ao baixar {url} (tentativa {attempt}): {e}")
+                dest.unlink(missing_ok=True)
+        return None
+
+    def _writeRanges(self, db: "databaseSQLite", acc_ranges: dict) -> "Counter":
+        from collections import Counter
+
+        prefix = vd.OSV_SOURCE_PREFIX
+        db.cursor.execute(
+            "SELECT cve_id FROM cves WHERE list_version_ranges LIKE ?",
+            (f'%"source": "{prefix}%',),
+        )
+        stored_osv = {row[0] for row in db.cursor.fetchall()}
+        written: Counter = Counter()
+        for i, cve_id in enumerate(sorted(set(acc_ranges) | stored_osv), 1):
+            current = db._loadJsonList(cve_id, "list_version_ranges") or []
+            others = [
+                r
+                for r in current
+                if isinstance(r, dict)
+                and not str(r.get("source") or "").startswith(prefix)
+            ]
+            chosen = osv_versions.select_osv_ranges(acc_ranges.get(cve_id), others)
+            try:
+                db.setVersionData(cve_id, chosen, replace_source_prefix=prefix)
+            except ValueError as e:
+                print(f"[WARN] osv-versions: {cve_id}: {e}")
+                continue
+            if chosen:
+                written["CVEs com item osv"] += 1
+                for item in chosen:
+                    written[item["source"]] += 1
+            elif cve_id in stored_osv:
+                written["CVEs com itens osv removidos"] += 1
+            if i % self.COMMIT_EVERY == 0:
+                db.conn.commit()
+                print(f"[INFO] osv-versions: {i} CVEs gravados...")
+        db.conn.commit()
+        return written
+
+    def _linkRepositories(self, db: "databaseSQLite", acc_repos: dict) -> None:
+        for cve_id in sorted(acc_repos):
+            for url in sorted(acc_repos[cve_id]):
+                fullpath = db._fullpathFromUrl(url)
+                if fullpath:
+                    db.linkRepository(cve_id, fullpath, self.RELATION_GIT)
+
+    def _linkWordpress(self, db: "databaseSQLite", acc_wp: dict) -> None:
+        for cve_id in sorted(acc_wp):
+            for kind, raw_slug in sorted(acc_wp[cve_id]):
+                slug = WordPressExtractor._cleanSlug(raw_slug)
+                if not slug:
+                    continue
+                db.insertWordpressRepository(slug, kind)
+                db.cursor.execute(
+                    "INSERT OR IGNORE INTO cve_repositories "
+                    "(cve_id, repository_fullpath, relation_type) VALUES (?, ?, ?)",
+                    (
+                        cve_id,
+                        WordPressExtractor.fullpathFromSlug(slug, kind),
+                        self.RELATION_WORDPRESS,
+                    ),
+                )
+
+    @staticmethod
+    def _counts(db: "databaseSQLite") -> dict:
+        queries = {
+            "CVEs com faixa": "SELECT COUNT(*) FROM cves WHERE exists_version_ranges = 1",
+            "CVEs sem repositório": (
+                "SELECT COUNT(*) FROM cves c WHERE NOT EXISTS "
+                "(SELECT 1 FROM cve_repositories r WHERE r.cve_id = c.cve_id)"
+            ),
+            "vínculos osv-git": (
+                "SELECT COUNT(*) FROM cve_repositories WHERE relation_type = 'osv-git'"
+            ),
+            "CVEs com plugin WordPress": (
+                "SELECT COUNT(DISTINCT cve_id) FROM cve_repositories "
+                "WHERE repository_fullpath LIKE 'wordpress.org/plugins/%'"
+            ),
+            "CVEs com tema WordPress": (
+                "SELECT COUNT(DISTINCT cve_id) FROM cve_repositories "
+                "WHERE repository_fullpath LIKE 'wordpress.org/themes/%'"
+            ),
+            "repos pendentes de verificação": (
+                "SELECT COUNT(*) FROM repositories WHERE is_exists IS NULL"
+            ),
+        }
+        out = {}
+        for label, sql in queries.items():
+            db.cursor.execute(sql)
+            out[label] = db.cursor.fetchone()[0]
+        return out
+
+    @staticmethod
+    def _report(before: dict, after: dict, written, skipped, records: int) -> None:
+        print(f"[INFO] osv-versions: {records} registros OSV distintos lidos")
+        for label in before:
+            delta = after[label] - before[label]
+            print(f"[INFO] osv-versions: {label}: {before[label]} -> {after[label]} ({delta:+d})")
+        if written:
+            print(f"[INFO] osv-versions: itens gravados por fonte: {dict(written.most_common())}")
+        if skipped:
+            top = ", ".join(f"{k}={v}" for k, v in skipped.most_common(15))
+            print(f"[INFO] osv-versions: descartes mais comuns: {top}")
+
+
 class VersionBaseline:
     """
     Linha de base (só leitura) dos dados de versão — Fase 0.
@@ -6030,6 +6277,7 @@ def main() -> None:
             "update-fixes",
             "version-baseline",
             "cvelist-versions",
+            "osv-versions",
             "manifest",
             "all",
         ],
@@ -6050,8 +6298,9 @@ def main() -> None:
             "'update-fixes' (recalculate commits_fix), "
             "'version-baseline' (read-only baseline of version/compare data; see --cvelist-sample), "
             "'cvelist-versions' (one-off backfill of list_version_ranges from the all_CVEs zip; see --if-missing), "
+            "'osv-versions' (OSV: version ranges, GitHub repos of GIT ranges, WordPress plugins/themes), "
             "'manifest' (generate public/db/manifest.json), "
-            "'all' (cves+repos+advisories+pocs+nuclei+epss+wordpress+scan-manifests+osv-npm+npm+packagist+manifest)"
+            "'all' (cves+repos+advisories+pocs+nuclei+epss+osv-versions+wordpress+scan-manifests+osv-npm+npm+packagist+manifest)"
         ),
     )
     parser.add_argument(
@@ -6066,12 +6315,17 @@ def main() -> None:
     parser.add_argument(
         "--source-db",
         default=None,
-        help="version-baseline / cvelist-versions: SQLite to use (default: data/source.sqlite)",
+        help="version-baseline / cvelist-versions / osv-versions: SQLite to use (default: data/source.sqlite)",
     )
     parser.add_argument(
         "--if-missing",
         action="store_true",
         help="cvelist-versions: skip when the backfill marker (sources.cvelistV5-versions) exists",
+    )
+    parser.add_argument(
+        "--osv-dir",
+        default=None,
+        help="osv-versions: directory with local <ecosystem>.zip files instead of downloading them",
     )
     parser.add_argument(
         "--cvelist-zip",
@@ -6283,6 +6537,22 @@ def main() -> None:
         MissingNucleiTemplates().run(db)
         db.conn.close()
 
+    if args.command in ["cvelist-versions", "all"]:
+        CVElistV5().runVersionBackfill(
+            if_missing=args.if_missing or args.command == "all",
+            zip_path=Path(args.cvelist_zip) if args.cvelist_zip else None,
+            db_path=Path(args.source_db) if args.source_db else None,
+        )
+
+    if args.command in ["osv-versions", "all"]:
+        print("[INFO] Reading OSV: version ranges, GIT repositories, WordPress plugins/themes...")
+        db_path = Path(args.source_db) if args.source_db else CVElistV5.DATA_DIR / "source.sqlite"
+        db = databaseSQLite(db_path)
+        try:
+            OsvVersions().run(db, osv_dir=Path(args.osv_dir) if args.osv_dir else None)
+        finally:
+            db.conn.close()
+
     if args.command in ["wordpress", "all"]:
         print(
             "[INFO] Enriching WordPress plugins with install/download metrics (rix4uni/wordpress-plugins)..."
@@ -6348,13 +6618,6 @@ def main() -> None:
         ).run(
             cvelist_sample=args.cvelist_sample,
             output=Path(args.baseline_output) if args.baseline_output else None,
-        )
-
-    if args.command in ["cvelist-versions", "all"]:
-        CVElistV5().runVersionBackfill(
-            if_missing=args.if_missing or args.command == "all",
-            zip_path=Path(args.cvelist_zip) if args.cvelist_zip else None,
-            db_path=Path(args.source_db) if args.source_db else None,
         )
 
     if args.command in ["manifest", "all"]:

@@ -41,6 +41,8 @@ KNOWN_SOURCES = (
     "osv-go",
     "osv-rustsec",
     "osv-git",
+    "osv-cpe",
+    "osv-bit",
     "osv-wordpress",
     "nvd",
     "descricao",
@@ -51,6 +53,10 @@ SOURCE_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 # Fontes da Fase 1 (CVE List V5). Republicar um CVE substitui só os itens delas
 # (setVersionData(..., replace_sources=CVELIST_SOURCES)); OSV/GHSA etc. ficam.
 CVELIST_SOURCES = frozenset({"cvelist", "cvelist-github-text", "cvelist-adp"})
+
+# Fontes da Fase 2 (OSV): todas começam com este prefixo (osv-ghsa, osv-pysec, osv-git,
+# osv-cpe…). A cada execução o passo osv-versions substitui todos os itens delas.
+OSV_SOURCE_PREFIX = "osv-"
 
 # Valores que contam como "sem versão".
 EMPTY_VERSIONS = frozenset({"0", "*", "n/a", "unspecified", "", "-", "unknown", "all"})
@@ -178,6 +184,8 @@ def _selftest() -> None:
     assert normalize_version("0.1") == "0.1"
     assert normalize_version("all-in-one-1.0") == "all-in-one-1.0"
     assert CVELIST_SOURCES <= set(KNOWN_SOURCES)
+    assert all(SOURCE_RE.match(s) for s in KNOWN_SOURCES)
+    assert not any(s.startswith(OSV_SOURCE_PREFIX) for s in CVELIST_SOURCES)
 
     # make_range: só os 5 campos, normalizados
     r = make_range("SEMVER", "3.7.0", "3.8.3", None, "nvd")

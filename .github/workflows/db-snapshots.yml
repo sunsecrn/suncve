@@ -113,6 +113,13 @@ jobs:
         run: |
           python scripts/create-manifest.py advisories ${{ github.event.inputs.advisories_full == 'true' && '--full' || '' }}
 
+      # Fase 2: OSV (osv.dev). Faixas de versão osv-* em list_version_ranges,
+      # repositórios GitHub das faixas GIT e plugins/temas WordPress pelo slug.
+      # Antes de 'wordpress' e 'repos', que enriquecem/verificam o que ele liga.
+      - name: Enrich from OSV (versions, repos, WordPress)
+        run: |
+          python scripts/create-manifest.py osv-versions
+
       - name: Enrich POCs from PoC-in-GitHub
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

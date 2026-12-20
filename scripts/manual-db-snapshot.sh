@@ -226,6 +226,7 @@ CM=(scripts/create-manifest.py)
 run_step cves              "$PY" "${CM[@]}" cves --year-auto
 run_step cvelist-versions  "$PY" "${CM[@]}" cvelist-versions --if-missing
 run_step advisories        "$PY" "${CM[@]}" advisories "${ADVISORIES_ARGS[@]}"
+run_step osv-versions      "$PY" "${CM[@]}" osv-versions
 run_step pocs              "$PY" "${CM[@]}" pocs
 run_step nuclei            "$PY" "${CM[@]}" nuclei
 run_step wordfence-nuclei  "$PY" "${CM[@]}" wordfence-nuclei
