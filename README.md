@@ -307,9 +307,13 @@ puras, autoteste com `--selftest`).
   `cve_repositories` (sem PoC, sem `wordpress.org/…`, sem repo inexistente).
 - **Tags:** `git ls-remote --tags` (sem API). Cada tag vira esquema + versão:
   `v3.8.3`, `gnutls_3_8_3`, `nome-1.2.3`, `pkg@1.2.3`, ImageMagick `7.1.1-41`,
-  OpenSSL `1_1_1w`, minio `RELEASE.2026-03-17T21-25-16Z`. `3.5` e `3.5.0` são a
-  mesma versão; rc/beta/alpha/pre/dev são pré-release. Esquemas cujas tags apontam
-  para o mesmo commit (`mysql-8.0.46` = `mysql-cluster-8.0.46`) contam como um só.
+  OpenSSL `1_1_1w`, minio `RELEASE.2026-03-17T21-25-16Z`, ffmpeg `n7.0.1`. O nível
+  de patch numerado (magento `2.4.4-p2`, checkmk `v2.2.0p20`, OpenSSH `V_9_8_P1`) e
+  o GA do liferay (`7.4.3.108-ga108`) entram como mais um número da versão
+  (`2.4.4` < `2.4.4-p1` < `2.4.4-p2`). `3.5` e `3.5.0` são a mesma versão;
+  rc/beta/alpha/pre/dev são pré-release. Esquemas cujas tags apontam para o mesmo
+  commit (`mysql-8.0.46` = `mysql-cluster-8.0.46`) contam como um só; se o hash do
+  OSV é de um commit com rc e final (`v4.1.2-rc1` = `v4.1.2`), vale a final.
 - **Par:** head = tag da versão corrigida; base = a maior versão estável menor
   que ela, no mesmo esquema (ordem de versão, não de data). A corrigida é o
   `fixed` declarado (`versao-declarada`), a tag cujo commit é o hash GIT `fixed`

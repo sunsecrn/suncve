@@ -31,7 +31,7 @@ from typing import Iterable
 import version_data as vd
 
 # Muda quando a regra de montagem/validação muda: força refazer todos os pares.
-RULES_VERSION = "2"
+RULES_VERSION = "3"
 
 METHOD_RANK = {"osv-git-tag": 0, "versao-declarada": 1, "proxima-tag": 2, "tag-contains": 3}
 MAX_PAIRS = 10
@@ -42,8 +42,8 @@ OWN_RELATIONS = frozenset({"fix_commit", "osv-git", "package", "advisory"})
 # Nome de tag aceito numa URL de comparação (sem espaço, '#', '?', '%', '..').
 TAG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-/+@]*$")
 HEX_RE = re.compile(r"^[0-9a-f]{7,40}$")
-# Início da versão: começo do nome, logo depois de um separador ou de um "v"/"V"
-# que vem no começo ou depois de um separador ("v1.2", "release-v1.2", "pkg/v1.2").
+# Início da versão: começo do nome, logo depois de um separador, de um "v" que vem no
+# começo ou depois de um separador ("v1.2", "release-v1.2") ou de uma letra no começo ("n7.0").
 _NUMS_RE = re.compile(r"\d+(?:[._-]\d+)*")
 _SEPS = "-_/@."
 
@@ -55,8 +55,16 @@ def _find_version(text: str):
         if not ch.isdigit() or (i and text[i - 1].isdigit()):
             continue
         prev = text[i - 1] if i else ""
+        # "v" no começo ou depois de separador ("v1.2", "release-v1.2"); outra letra só
+        # no começo do nome ("n7.0" do ffmpeg, "r1.2"). "pam_p11-0.1" e "python3-1.2" não.
         if i == 0 or prev in _SEPS or (prev in "vV" and (i == 1 or text[i - 2] in _SEPS)):
             return _NUMS_RE.match(text, i)
+        if i == 1 and prev.isalpha():
+            # Letra no começo só é prefixo se o número não continua em letra:
+            # "n7.0" sim, "n8n@2.1" (nome do pacote) não.
+            m = _NUMS_RE.match(text, i)
+            if m.end() == len(text) or not text[m.end()].isalpha():
+                return m
     return None
 _PRE_RE = re.compile(
     r"^[-._+~]?(?:alpha|beta|rc|pre|preview|dev|snapshot|nightly|canary|insiders|ea|cr|"
@@ -64,6 +72,11 @@ _PRE_RE = re.compile(
 )
 _LETTER_RE = re.compile(r"^[a-z]$")  # OpenSSL 1.1.1w
 _DATETIME_RE = re.compile(r"^t(\d+)[-:](\d+)[-:](\d+)z?$")  # minio RELEASE.2026-03-17T21-25-16Z
+# Nível de patch e GA numerados: magento 2.4.4-p4, checkmk v2.2.0p20, OpenSSH V_9_8_P1,
+# liferay 7.4.3.108-ga108. O número vira mais um componente; "p" fica no mesmo esquema
+# da versão simples (2.4.4 < 2.4.4-p1 < 2.4.4-p2), "ga"/"sp" ficam no sufixo.
+_NUMBERED_RE = re.compile(r"^[-._]?(p|patch|pl|ga|sp)[-._]?(\d+)$")
+_PATCH_LEVEL = ("p", "patch", "pl")
 GHSA_RE = re.compile(r"GHSA(?:-[23456789cfghjmpqrvwx]{4}){3}", re.IGNORECASE)
 _ADVISORY_RE = re.compile(
     r"github\.com/([^/\s]+)/([^/\s#?]+)/security/advisories/(GHSA(?:-[0-9a-z]{4}){3})",
@@ -126,6 +139,11 @@ def parse_version_text(text: str) -> TagVersion | None:
             nums.extend(int(n) for n in _DATETIME_RE.match(rest).groups())
         elif _PRE_RE.match(rest):
             pre = re.sub(r"[^a-z0-9]", "", rest)
+        elif _NUMBERED_RE.match(rest):
+            word, n = _NUMBERED_RE.match(rest).groups()
+            nums.append(int(n))
+            if word not in _PATCH_LEVEL:
+                suffix = "-" + word
         else:
             suffix = rest
     return TagVersion(
@@ -284,9 +302,13 @@ def build_pairs(ranges: Iterable[dict], index: TagIndex) -> PairResult:
         else:
             tags = list({id(t): t for sha, ts in index.by_sha.items()
                          if sha.startswith(h) for t in ts}.values())
-        schemes = {t.version.scheme for t in tags}
-        for t in tags:
-            fixed_c.append((0, 0, t, len(schemes)))
+        # Várias tags no mesmo commit e esquema (v4.1.2-rc1 = v4.1.2): fica uma,
+        # a estável se houver.
+        per_scheme: dict[tuple, Tag] = {}
+        for t in sorted(tags, key=lambda t: (not t.version.stable, t.version.order, t.name)):
+            per_scheme.setdefault(t.version.scheme, t)
+        for t in per_scheme.values():
+            fixed_c.append((0, 0, t, len(per_scheme)))
     lasts: list[tuple] = []
     not_found = []
     for i in ranges:
@@ -570,6 +592,35 @@ def _selftest() -> None:
     assert _urls(build_pairs([_r("7.1.1-41")], idx)) == ["7.1.1-40...7.1.1-41"]
     idx = TagIndex.from_ls_remote(_ls("OpenSSL_1_1_1v", "OpenSSL_1_1_1w", "openssl-3.0.12"))
     assert _urls(build_pairs([_r("1.1.1w")], idx)) == ["OpenSSL_1_1_1v...OpenSSL_1_1_1w"]
+    # Prefixo de uma letra (ffmpeg n7.0); "python3-1.2" continua com prefixo "python3-"
+    idx = TagIndex.from_ls_remote(_ls("n6.1.2", "n7.0", "n7.0.1", "n7.0.2"))
+    assert idx.by_name["n7.0.1"].version.scheme == ("n", ".", "")
+    assert _urls(build_pairs([_r("7.0.2")], idx)) == ["n7.0.1...n7.0.2"]
+    assert _urls(build_pairs([_r("7.0")], idx)) == ["n6.1.2...n7.0"]
+    assert parse_version_text("python3-1.2").scheme[0] == "python3-"
+    assert parse_version_text("pam_p11-0.1.1").scheme[0] == "pam_p11-"
+    assert parse_version_text("n8n@2.25.7").scheme[0] == "n8n@"
+    assert parse_version_text("n8n@2.25.7").nums == (2, 25, 7)
+    # Nível de patch: magento -pN, checkmk pN e OpenSSH _PN no esquema da versão simples
+    idx = TagIndex.from_ls_remote(_ls("2.4.3", "2.4.4", "2.4.4-p1", "2.4.4-p2", "2.4.5"))
+    assert _urls(build_pairs([_r("2.4.4-p2")], idx)) == ["2.4.4-p1...2.4.4-p2"]
+    assert _urls(build_pairs([_r("2.4.4-p1")], idx)) == ["2.4.4...2.4.4-p1"]
+    assert _urls(build_pairs([_r("2.4.4")], idx)) == ["2.4.3...2.4.4"]
+    idx = TagIndex.from_ls_remote(_ls("v2.2.0", "v2.2.0p19", "v2.2.0p20", "v2.3.0"))
+    assert _urls(build_pairs([_r("2.2.0p20")], idx)) == ["v2.2.0p19...v2.2.0p20"]
+    idx = TagIndex.from_ls_remote(_ls("V_9_7_P1", "V_9_8_P1"))
+    assert _urls(build_pairs([_r("9.8p1")], idx)) == ["V_9_7_P1...V_9_8_P1"]
+    # GA numerado (liferay 7.4.3.108-ga108): o sufixo é "-ga", o número é componente
+    idx = TagIndex.from_ls_remote(_ls("7.4.3.107-ga107", "7.4.3.108-ga108"))
+    assert idx.by_name["7.4.3.108-ga108"].version.scheme == ("", ".", "-ga")
+    assert _urls(build_pairs([_r("7.4.3.108-ga108")], idx)) == ["7.4.3.107-ga107...7.4.3.108-ga108"]
+    # Hash do OSV num commit com rc e final (mattermost v4.1.2-rc1 = v4.1.2): vale a final
+    same = hashlib.sha1(b"c412").hexdigest()
+    ls = _ls("v4.1.1") + f"\n{same}\trefs/tags/v4.1.2-rc1\n{same}\trefs/tags/v4.1.2"
+    idx = TagIndex.from_ls_remote(ls)
+    r = build_pairs([vd.make_range("GIT", None, same, None, "osv-git")], idx)
+    assert _urls(r) == ["v4.1.1...v4.1.2"] and r.pairs[0].method == "osv-git-tag", _urls(r)
+    assert not any("divergem" in n for n in r.notes), r.notes
     # Monorepo: a versão casa em dois esquemas → dois pares, multi_scheme
     idx = TagIndex.from_ls_remote(_ls("a@1.0.0", "a@1.0.1", "b@1.0.0", "b@1.0.1"))
     r = build_pairs([_r("1.0.1")], idx)

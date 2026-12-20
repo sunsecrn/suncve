@@ -6623,7 +6623,8 @@ class VersionCompares:
             status = "inacessivel" if self._gone(err) else "erro"
             out["tags"], out["error"] = status, (err.strip().splitlines() or [""])[-1][:200]
             for w in works:
-                out["cves"][w["cve"]] = (status, {"fp": w["fp"], "pairs": [], "notes": []})
+                out["cves"][w["cve"]] = (status, {"fp": w["fp"], "pairs": [], "notes": [],
+                                                  "err": "ls-remote: " + out["error"]})
             return out
         index = vc.TagIndex.from_ls_remote(stdout)
         out["n_tags"] = len(index.tags)
@@ -6673,7 +6674,7 @@ class VersionCompares:
                 touched.update({id(w): w for w, _r in fallback})
                 for w in touched.values():
                     _r, info = out["cves"][w["cve"]]
-                    out["cves"][w["cve"]] = ("erro", info)
+                    out["cves"][w["cve"]] = ("erro", {**info, "err": "fetch: " + out["error"]})
                 return out
             out["fetched"] = True
 
@@ -6764,8 +6765,22 @@ class VersionCompares:
         db.setCacheEntry(f"https://github.com/{repo}", "tags", r["tags"],
                          json.dumps({"n": r["n_tags"]}), now_iso)
         for cve, (result, info) in r["cves"].items():
-            db.setCacheEntry(f"https://github.com/{repo}#{cve}", "compare-cve", result,
-                             json.dumps(info, sort_keys=True), now_iso)
+            url = f"https://github.com/{repo}#{cve}"
+            if result == "erro":
+                # Falha de rede não apaga o que já foi validado: os pares da linha
+                # anterior continuam (os positivos estão no cache de compare).
+                old = db.cursor.execute(
+                    "SELECT detail FROM url_cache WHERE url = ? AND kind = 'compare-cve'",
+                    (url,)).fetchone()
+                try:
+                    old_pairs = json.loads(old[0] or "{}").get("pairs", []) if old else []
+                except ValueError:
+                    old_pairs = []
+                seen = {p["url"] for p in info.get("pairs", [])}
+                keep = [p for p in old_pairs if isinstance(p, dict) and p.get("url") not in seen]
+                if keep:
+                    info = {**info, "pairs": info.get("pairs", []) + keep}
+            db.setCacheEntry(url, "compare-cve", result, json.dumps(info, sort_keys=True), now_iso)
         for key, ev, detail in r["compares"]:
             db.setCacheEntry(key, "compare", ev, detail, now_iso)
 
@@ -6847,6 +6862,8 @@ class VersionCompares:
         fetch_s = 0.0
         max_kb = 0
         slow: list[tuple] = []
+        errors: Counter = Counter()
+        err_examples: list[str] = []
         self.DATA_DIR.mkdir(parents=True, exist_ok=True)
         tmp_root = Path(tempfile.mkdtemp(prefix="version-compare-", dir=self.DATA_DIR))
         try:
@@ -6886,6 +6903,12 @@ class VersionCompares:
                             fetch_s += r["fetch_s"]
                             max_kb = max(max_kb, r["fetch_kb"])
                         slow.append((r.get("seconds", 0), r["repo"], r["fetch_kb"], r["error"]))
+                        if r["error"]:
+                            step = "ls-remote" if r["tags"] in ("erro", "inacessivel") else "fetch"
+                            msg = re.sub(r"[0-9a-f]{7,40}", "<sha>", r["error"])
+                            errors[f"{step}: {msg}"] += 1
+                            if len(err_examples) < 10:
+                                err_examples.append(f"{r['repo']}: {step}: {r['error']}")
                         if done % self.COMMIT_EVERY == 0:
                             db.conn.commit()
                             el = time.time() - t0
@@ -6915,6 +6938,12 @@ class VersionCompares:
             print("  notas (top 10): " + "; ".join(f"{k}={v}" for k, v in notes.most_common(10)))
         for e in examples:
             print(f"    {e}")
+        if errors:
+            print(f"  repos com erro de git: {sum(errors.values())} (mensagens, top 10):")
+            for msg, n in errors.most_common(10):
+                print(f"    {n}x {msg}")
+            for e in err_examples:
+                print(f"    ex.: {e}")
         for s, repo, kb, err in sorted(slow, reverse=True)[:5]:
             print(f"  lento: {repo} {s:.0f}s {kb / 1024:.1f} MB {err}")
         print(f"[INFO] version-compare: {time.time() - t0:.0f}s")
