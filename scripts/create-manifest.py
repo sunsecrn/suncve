@@ -39,6 +39,13 @@ try:
 except ModuleNotFoundError:
     BeautifulSoup = None  # type: ignore[assignment]
 
+# Módulo irmão (scripts/version_data.py): formato e validação dos dados de versão.
+# Garante o import mesmo quando este arquivo é carregado de outro diretório.
+import sys as _sys
+
+_sys.path.insert(0, str(Path(__file__).resolve().parent))
+import version_data as vd  # noqa: E402
+
 
 def derive_cve_title(raw_title: str | None, description: str | None) -> str:
     """Deriva o título da CVE de forma consistente em todos os caminhos.
@@ -927,7 +934,11 @@ class databaseSQLite:
             list_nuclei JSON,
             epss REAL,
             epss_percentile REAL,
-            epss_date TEXT
+            epss_date TEXT,
+            exists_version_ranges BOOLEAN DEFAULT 0,
+            list_version_ranges JSON,
+            exists_version_compare BOOLEAN DEFAULT 0,
+            list_version_compare JSON
         )
         """)
 
@@ -979,6 +990,26 @@ class databaseSQLite:
                 self.cursor.execute(column_ddl)
             except sqlite3.OperationalError:
                 pass  # Coluna já existe
+
+        # Migração: versões afetadas/corrigidas e comparação entre tags (Fase 0).
+        # Formato dos itens e regras dos exists_* em scripts/version_data.py; a
+        # escrita passa sempre por setVersionData.
+        for column_ddl in (
+            "ALTER TABLE cves ADD COLUMN exists_version_ranges BOOLEAN DEFAULT 0",
+            "ALTER TABLE cves ADD COLUMN list_version_ranges JSON",
+            "ALTER TABLE cves ADD COLUMN exists_version_compare BOOLEAN DEFAULT 0",
+            "ALTER TABLE cves ADD COLUMN list_version_compare JSON",
+        ):
+            try:
+                self.cursor.execute(column_ddl)
+            except sqlite3.OperationalError:
+                pass  # Coluna já existe
+        self.cursor.execute(
+            "UPDATE cves SET exists_version_ranges = 0 WHERE exists_version_ranges IS NULL"
+        )
+        self.cursor.execute(
+            "UPDATE cves SET exists_version_compare = 0 WHERE exists_version_compare IS NULL"
+        )
 
         # 2. Tabela de Scores (1 CVE -> N Scores)
         self.cursor.execute("""
@@ -1762,13 +1793,29 @@ class databaseSQLite:
             list_exploit_json = json.dumps(complement["list_exploit"])
             list_commit_json = json.dumps(complement["list_commit"])
 
-            # Insert CVE principal com dados complementares
+            # Insert CVE principal com dados complementares.
+            # UPSERT (e não INSERT OR REPLACE): o REPLACE apaga a linha e reinsere,
+            # zerando toda coluna fora desta lista (versões, nuclei, KEV, EPSS) sempre
+            # que um delta republica o CVE. Aqui só as colunas controladas pelo
+            # insertCVE são sobrescritas; as de enriquecimento são preservadas.
             self.cursor.execute(
                 """
-            INSERT OR REPLACE INTO cves 
+            INSERT INTO cves
             (cve_id, state, date_published, date_updated, date_reserved, title, description,
              exists_exploit, exists_commit, list_exploit, list_commit, list_references)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(cve_id) DO UPDATE SET
+                state = excluded.state,
+                date_published = excluded.date_published,
+                date_updated = excluded.date_updated,
+                date_reserved = excluded.date_reserved,
+                title = excluded.title,
+                description = excluded.description,
+                exists_exploit = excluded.exists_exploit,
+                exists_commit = excluded.exists_commit,
+                list_exploit = excluded.list_exploit,
+                list_commit = excluded.list_commit,
+                list_references = excluded.list_references
             """,
                 (
                     cve_id,
@@ -2144,6 +2191,61 @@ class databaseSQLite:
                 (json.dumps(current), cve_id),
             )
         return added
+
+    @staticmethod
+    def _validVersionItems(items: list, coerce) -> list[dict]:
+        """Itens já gravados que ainda passam na validação (os inválidos são descartados)."""
+        valid = []
+        for item in items:
+            try:
+                valid.append(coerce(item))
+            except ValueError as e:
+                print(f"[WARN] Descartando item de versão inválido do banco: {e}")
+        return valid
+
+    def setVersionData(
+        self,
+        cve_id: str,
+        ranges: list[dict] | None = None,
+        compares: list[dict] | None = None,
+    ) -> bool:
+        """
+        Único ponto de escrita de list_version_ranges / list_version_compare e dos
+        flags exists_version_* (formato e regras em scripts/version_data.py).
+
+        Mescla os itens novos com os já gravados (dedup + ordem estável) e recalcula
+        os exists_*. Itens novos inválidos levantam ValueError: construa-os com
+        vd.make_range / vd.make_compare. Retorna False se o CVE não existir.
+        """
+        current_ranges = self._loadJsonList(cve_id, "list_version_ranges")
+        if current_ranges is None:
+            return False
+        current_compares = self._loadJsonList(cve_id, "list_version_compare") or []
+
+        merged_ranges = vd.merge_ranges(
+            self._validVersionItems(current_ranges, vd.coerce_range), ranges
+        )
+        merged_compares = vd.merge_compares(
+            self._validVersionItems(current_compares, vd.coerce_compare), compares
+        )
+        self.cursor.execute(
+            """
+            UPDATE cves SET
+                exists_version_ranges = ?,
+                list_version_ranges = ?,
+                exists_version_compare = ?,
+                list_version_compare = ?
+            WHERE cve_id = ?
+            """,
+            (
+                int(vd.exists_ranges(merged_ranges)),
+                json.dumps(merged_ranges) if merged_ranges else None,
+                int(vd.exists_compare(merged_compares)),
+                json.dumps(merged_compares) if merged_compares else None,
+                cve_id,
+            ),
+        )
+        return True
 
     def mergeReferences(self, cve_id: str, new_refs: list[dict]) -> None:
         """
@@ -4123,7 +4225,7 @@ class GitHubAdvisory(GitHubArchiveSource):
     referências, scores CVSS, CWEs e pacotes afetados. Para CVEs que AINDA NÃO
     existem no banco (publicadas no GitHub Advisory antes do cvelist/NVD), CRIA a
     CVE via insertCVE — o GitHub Advisory passa a ser fonte de CVEs novas. Quando
-    o cvelist publicar a mesma CVE depois, o INSERT OR REPLACE de insertCVE
+    o cvelist publicar a mesma CVE depois, o UPSERT de insertCVE
     sobrescreve com os dados autoritativos. Advisories sem CVE são ignorados;
     advisories `withdrawn` não semeiam CVE nova (mas enriquecem se já existir).
 
@@ -5535,6 +5637,229 @@ class OsvNpmPackages:
         )
 
 
+class VersionBaseline:
+    """
+    Linha de base (só leitura) dos dados de versão — Fase 0.
+
+    Mede o que já existe no banco (exists_version_*, commits, repositórios,
+    GHSA, pacotes, tamanho) e, opcionalmente, a cobertura potencial da cvelistV5
+    numa amostra do zip all_CVEs: quantos CVEs trazem versões estruturadas em
+    containers.cna.affected[].versions e quantos só citam versão na descrição.
+    O zip é lido sem extração (só os JSON sorteados) e apagado no fim.
+    """
+
+    # "before 1.2.3", "prior to 1.2", "< 2.0", "fixed in 3.1", "through 4.5", "up to 1.0"
+    DESCRIPTION_VERSION_RE = re.compile(
+        r"\b(?:before|prior to|fixed in|through|up to(?: and including)?|<=?)\s*v?\d+(?:\.\d+)+",
+        re.IGNORECASE,
+    )
+
+    def __init__(self, db_path: Path, gz_path: Path | None = None):
+        self.db_path = Path(db_path)
+        self.gz_path = gz_path
+
+    @staticmethod
+    def _pct(part: int, total: int) -> float:
+        return round(100.0 * part / total, 2) if total else 0.0
+
+    def measureDatabase(self) -> dict:
+        if not self.db_path.exists():
+            raise SystemExit(f"[ERROR] Banco não encontrado: {self.db_path}")
+        conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(cves)")}
+
+        def count(sql: str) -> int:
+            return int(conn.execute(sql).fetchone()[0] or 0)
+
+        total = count("SELECT COUNT(*) FROM cves")
+        has_version_cols = {
+            "exists_version_ranges",
+            "list_version_ranges",
+            "exists_version_compare",
+            "list_version_compare",
+        } <= cols
+        version = {
+            "columns_present": has_version_cols,
+            "exists_version_ranges": count(
+                "SELECT COUNT(*) FROM cves WHERE exists_version_ranges = 1"
+            )
+            if has_version_cols
+            else 0,
+            "with_list_version_ranges": count(
+                "SELECT COUNT(*) FROM cves WHERE list_version_ranges IS NOT NULL"
+            )
+            if has_version_cols
+            else 0,
+            "exists_version_compare": count(
+                "SELECT COUNT(*) FROM cves WHERE exists_version_compare = 1"
+            )
+            if has_version_cols
+            else 0,
+        }
+
+        potential = {
+            "exists_commit": count("SELECT COUNT(*) FROM cves WHERE exists_commit = 1"),
+            "github_commit": count(
+                "SELECT COUNT(*) FROM cves WHERE list_commit LIKE '%github.com/%/commit/%'"
+            ),
+            "repo_linked": count("SELECT COUNT(DISTINCT cve_id) FROM cve_repositories"),
+            "repo_fix_commit": count(
+                "SELECT COUNT(DISTINCT cve_id) FROM cve_repositories "
+                "WHERE relation_type = 'fix_commit'"
+            ),
+            "ghsa_reference": count(
+                "SELECT COUNT(*) FROM cves WHERE list_references LIKE '%GHSA-%'"
+            ),
+        }
+        by_ecosystem = {
+            (eco or "unknown"): int(n)
+            for eco, n in conn.execute(
+                """
+                SELECT r.ecosystem, COUNT(DISTINCT cr.cve_id)
+                FROM cve_repositories cr
+                JOIN repositories r ON r.fullpath = cr.repository_fullpath
+                WHERE r.ecosystem IS NOT NULL AND r.ecosystem != ''
+                GROUP BY r.ecosystem
+                """
+            )
+        }
+        conn.close()
+
+        def with_pct(d: dict) -> dict:
+            return {k: {"count": v, "pct": self._pct(v, total)} for k, v in d.items()}
+
+        size = {"sqlite_bytes": self.db_path.stat().st_size}
+        if self.gz_path and Path(self.gz_path).exists():
+            size["gzip_bytes"] = Path(self.gz_path).stat().st_size
+        return {
+            "total_cves": total,
+            "version_data": version,
+            "potential_coverage": with_pct(potential),
+            "cves_by_package_ecosystem": with_pct(by_ecosystem),
+            "size": size,
+        }
+
+    @staticmethod
+    def _openInnerZip(zip_path: Path, work_dir: Path) -> tuple[zipfile.ZipFile, list[str]]:
+        """Abre o zip all_CVEs (que embrulha outro zip) e lista os JSON de CVE."""
+        outer = zipfile.ZipFile(zip_path)
+        inner_names = [n for n in outer.namelist() if n.endswith(".zip")]
+        if inner_names:
+            inner_path = work_dir / "cvelist_inner.zip"
+            with outer.open(inner_names[0]) as src, inner_path.open("wb") as dst:
+                shutil.copyfileobj(src, dst, length=1024 * 1024)
+            outer.close()
+            zf = zipfile.ZipFile(inner_path)
+        else:
+            zf = outer
+        names = [
+            n
+            for n in zf.namelist()
+            if n.endswith(".json") and Path(n).name.upper().startswith("CVE-")
+        ]
+        return zf, names
+
+    def measureCvelistSample(self, sample_size: int, seed: int = 20261220) -> dict:
+        import random
+
+        cvelist = CVElistV5()
+        release = cvelist.listReleases()
+        url = release.get("all_cves_url")
+        if not url:
+            raise SystemExit("[ERROR] URL do zip all_CVEs não encontrada na cvelistV5")
+
+        work_dir = Path(tempfile.mkdtemp(prefix="version-baseline-", dir=cvelist.DATA_DIR))
+        try:
+            zip_path = cvelist.downloadFile(url, work_dir / "all_CVEs.zip")
+            zf, names = self._openInnerZip(zip_path, work_dir)
+            rng = random.Random(seed)
+            sample = rng.sample(names, min(sample_size, len(names)))
+
+            stats = {
+                "published": 0,
+                "with_affected": 0,
+                "with_versions": 0,
+                "with_fix_boundary": 0,
+                "with_git_versions": 0,
+                "github_cna": 0,
+                "github_cna_with_fix_boundary": 0,
+                "description_version_only": 0,
+            }
+            version_types: dict[str, int] = {}
+            with zf:
+                for name in sample:
+                    try:
+                        data = json.loads(zf.read(name))
+                    except (KeyError, ValueError):
+                        continue
+                    meta = data.get("cveMetadata", {})
+                    if meta.get("state") != "PUBLISHED":
+                        continue
+                    stats["published"] += 1
+                    cna = data.get("containers", {}).get("cna", {})
+                    affected = cna.get("affected") or []
+                    versions = [
+                        v for a in affected for v in (a.get("versions") or []) if isinstance(v, dict)
+                    ]
+                    has_boundary = any(
+                        v.get("lessThan")
+                        or v.get("lessThanOrEqual")
+                        or (v.get("status") == "unaffected" and vd.normalize_version(v.get("version")))
+                        for v in versions
+                    )
+                    is_github = meta.get("assignerShortName") == "GitHub_M"
+                    stats["with_affected"] += bool(affected)
+                    stats["with_versions"] += bool(versions)
+                    stats["with_fix_boundary"] += has_boundary
+                    stats["with_git_versions"] += any(
+                        (v.get("versionType") or "").lower() == "git" for v in versions
+                    )
+                    stats["github_cna"] += is_github
+                    stats["github_cna_with_fix_boundary"] += is_github and has_boundary
+                    for vt in {(v.get("versionType") or "(sem versionType)").lower() for v in versions}:
+                        version_types[vt] = version_types.get(vt, 0) + 1
+                    if not has_boundary:
+                        desc = " ".join(
+                            d.get("value", "") for d in cna.get("descriptions") or []
+                        )
+                        stats["description_version_only"] += bool(
+                            self.DESCRIPTION_VERSION_RE.search(desc)
+                        )
+
+            published = stats["published"]
+            return {
+                "release": url,
+                "sample_size": len(sample),
+                "seed": seed,
+                "universe": len(names),
+                "metrics": {
+                    k: {"count": v, "pct_of_published": self._pct(v, published)}
+                    for k, v in stats.items()
+                },
+                "version_types": {
+                    k: {"count": v, "pct_of_published": self._pct(v, published)}
+                    for k, v in sorted(version_types.items(), key=lambda kv: -kv[1])
+                },
+            }
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    def run(self, cvelist_sample: int, output: Path | None = None) -> dict:
+        report = {
+            "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "database": self.measureDatabase(),
+        }
+        if cvelist_sample > 0:
+            report["cvelist_sample"] = self.measureCvelistSample(cvelist_sample)
+        text = json.dumps(report, ensure_ascii=False, indent=2)
+        print(text)
+        if output:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(text + "\n", encoding="utf-8")
+            print(f"[INFO] Linha de base salva em {output}")
+        return report
+
+
 def main() -> None:
     import argparse
     import os
@@ -5561,6 +5886,7 @@ def main() -> None:
             "wordfence-nuclei",
             "missing-templates",
             "update-fixes",
+            "version-baseline",
             "manifest",
             "all",
         ],
@@ -5579,12 +5905,29 @@ def main() -> None:
             "'npm' (enrich repos with npm package metadata using the scanned name), "
             "'packagist' (enrich repos with Packagist package metadata using the scanned name), "
             "'update-fixes' (recalculate commits_fix), "
+            "'version-baseline' (read-only baseline of version/compare data; see --cvelist-sample), "
             "'manifest' (generate public/db/manifest.json), "
             "'all' (cves+repos+advisories+pocs+nuclei+epss+wordpress+scan-manifests+osv-npm+npm+packagist+manifest)"
         ),
     )
     parser.add_argument(
         "--cve-ids", default="", help="Comma-separated CVE IDs for cves-ids command"
+    )
+    parser.add_argument(
+        "--cvelist-sample",
+        type=int,
+        default=20000,
+        help="version-baseline: CVEs sampled from the cvelistV5 all_CVEs zip (0 = skip the download)",
+    )
+    parser.add_argument(
+        "--source-db",
+        default=None,
+        help="version-baseline: SQLite to measure (default: data/source.sqlite)",
+    )
+    parser.add_argument(
+        "--baseline-output",
+        default=None,
+        help="version-baseline: optional path to also write the JSON report",
     )
     parser.add_argument(
         "--github-token",
@@ -5839,6 +6182,19 @@ def main() -> None:
         db.updateAllRepositoriesCommitsFix()
 
         db.conn.close()
+
+    if args.command == "version-baseline":
+        if args.cvelist_sample < 0:
+            raise SystemExit("[ERROR] --cvelist-sample must be >= 0")
+        source_db = (
+            Path(args.source_db) if args.source_db else CVElistV5.DATA_DIR / "source.sqlite"
+        )
+        VersionBaseline(
+            source_db, gz_path=Path(args.db_dir) / f"{args.db_file}.gz"
+        ).run(
+            cvelist_sample=args.cvelist_sample,
+            output=Path(args.baseline_output) if args.baseline_output else None,
+        )
 
     if args.command in ["manifest", "all"]:
         db_dir = Path(args.db_dir)

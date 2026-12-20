@@ -23,6 +23,12 @@ export interface CVE {
   epss: number | null; // EPSS probability [0-1]
   epss_percentile: number | null; // EPSS percentile [0-1]
   epss_date: string | null; // score_date do arquivo EPSS (YYYY-MM-DD)
+  // Versões afetadas/corrigidas e comparação entre tags (Fase 0: estrutura,
+  // ainda sem coleta). Formato em scripts/version_data.py.
+  exists_version_ranges: boolean;
+  list_version_ranges: string | null; // JSON string (array of VersionRange)
+  exists_version_compare: boolean;
+  list_version_compare: string | null; // JSON string (array of VersionCompare)
 }
 
 export interface CVEWithDetails extends CVE {
@@ -41,6 +47,23 @@ export interface NucleiTemplate {
   tags?: string[]; // info.tags
   url?: string; // raw.githubusercontent.com URL of the template
   source?: string; // enrichment source: undefined = projectdiscovery, 'wordfence' = topscoder/nuclei-wordfence-cve
+}
+
+// Item de cves.list_version_ranges (uma entrada por linha de release).
+// introduced = null significa "desde a primeira versão ou desconhecido".
+export interface VersionRange {
+  range_type: 'SEMVER' | 'ECOSYSTEM' | 'GIT' | 'custom';
+  introduced: string | null;
+  fixed: string | null;
+  last_affected: string | null;
+  source: string; // cvelist, osv-ghsa, nvd... (lista aberta, kebab-case)
+}
+
+// Item de cves.list_version_compare: link de comparação entre duas tags.
+export interface VersionCompare {
+  url: string; // https://github.com/<owner>/<repo>/compare/<a>...<b>
+  method: 'osv-git-tag' | 'versao-declarada' | 'proxima-tag' | 'tag-contains';
+  confidence: 'validada' | 'alta' | 'media' | 'baixa';
 }
 
 export interface CVEScore {

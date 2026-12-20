@@ -19,7 +19,9 @@ import type {
   RepositorySortConfig,
   RepositorySearchResult,
   RepositorySearchResultsPage,
-  NucleiTemplate
+  NucleiTemplate,
+  VersionCompare,
+  VersionRange
 } from './types.js';
 
 type Params = (string | number)[];
@@ -42,10 +44,15 @@ function parseJsonArray(value: unknown): unknown[] {
 export class SunCveQueries {
   private readonly hasNucleiCol: boolean;
   private readonly hasEpssCol: boolean;
+  private readonly hasVersionCols: boolean;
 
   constructor(private readonly db: Db) {
     this.hasNucleiCol = db.hasColumn('cves', 'exists_nuclei');
     this.hasEpssCol = db.hasColumn('cves', 'epss');
+    // Versões e comparação entre tags (Fase 0): ausentes em snapshots antigos.
+    this.hasVersionCols =
+      db.hasColumn('cves', 'list_version_ranges') &&
+      db.hasColumn('cves', 'list_version_compare');
   }
 
   private repoCol(name: string, expr = 'r'): string {
@@ -501,6 +508,13 @@ export class SunCveQueries {
     const max = Number(cve.max_score ?? 0);
 
     const nuclei = parseJsonArray(cve.list_nuclei) as NucleiTemplate[];
+    // SELECT c.* em snapshot antigo não traz as colunas: vira false / [].
+    const versionRanges = parseJsonArray(
+      cve.list_version_ranges
+    ) as VersionRange[];
+    const versionCompare = parseJsonArray(
+      cve.list_version_compare
+    ) as VersionCompare[];
 
     return {
       cve_id: cve.cve_id,
@@ -522,7 +536,11 @@ export class SunCveQueries {
       references: parseJsonArray(cve.list_references),
       exploits: parseJsonArray(cve.list_exploit),
       commits: parseJsonArray(cve.list_commit),
-      nuclei
+      nuclei,
+      exists_version_ranges: Boolean(cve.exists_version_ranges),
+      version_ranges: versionRanges,
+      exists_version_compare: Boolean(cve.exists_version_compare),
+      version_compare: versionCompare
     };
   }
 
@@ -1118,7 +1136,8 @@ export class SunCveQueries {
       status: 'ok',
       db_path: this.db.path,
       total_cves: count?.n ?? 0,
-      has_nuclei_column: this.hasNucleiCol
+      has_nuclei_column: this.hasNucleiCol,
+      has_version_columns: this.hasVersionCols
     };
   }
 }

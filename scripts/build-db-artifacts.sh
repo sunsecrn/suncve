@@ -105,6 +105,22 @@ last_row = cur.fetchone()
 
 cur.execute("SELECT COUNT(*) FROM cves WHERE cve_id LIKE 'CVE-%'")
 count_row = cur.fetchone()
+
+# Dados de versão (Fase 0): contagens para acompanhar a cobertura a cada snapshot.
+# Snapshots anteriores à migração não têm as colunas: reporta columns_present=false.
+cve_columns = {row[1] for row in cur.execute("PRAGMA table_info(cves)")}
+version_data = {"columns_present": False, "exists_version_ranges": 0, "exists_version_compare": 0}
+if {"exists_version_ranges", "exists_version_compare"} <= cve_columns:
+    cur.execute(
+        "SELECT COALESCE(SUM(exists_version_ranges = 1), 0), "
+        "COALESCE(SUM(exists_version_compare = 1), 0) FROM cves"
+    )
+    ranges_count, compare_count = cur.fetchone()
+    version_data = {
+        "columns_present": True,
+        "exists_version_ranges": int(ranges_count),
+        "exists_version_compare": int(compare_count),
+    }
 conn.close()
 
 now = datetime.now(timezone.utc)
@@ -121,6 +137,7 @@ scan_metadata = {
         "to": last_row[0] if last_row else None,
     },
     "total_cves": int(count_row[0]) if count_row and count_row[0] is not None else 0,
+    "version_data": version_data,
 }
 
 manifest = {
