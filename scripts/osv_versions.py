@@ -21,8 +21,6 @@ Fontes (`source`):
   - osv-git        faixas GIT (hashes) dos registros que o osv.dev converte do CVE List
                    (id CVE-…). O hash `fixed` é o commit da tag da versão corrigida, não
                    o commit do patch: não serve como commit de correção.
-  - osv-cpe        faixas de CPE do NVD que o osv.dev guarda nesses mesmos registros
-                   (ranges[].database_specific.extracted_events com source CPE_RANGE).
 
 Regras:
   - Registro -> CVEs: o id quando começa com CVE-, senão os aliases CVE-*. Registros
@@ -32,7 +30,8 @@ Regras:
   - Faixa aberta (só introduced): `last_known_affected_version_range` "<= X" dá
     last_affected X; "< X" não dá nada (X não é uma versão corrigida conhecida).
   - Registros convertidos do CVE List (id CVE-…): as faixas não-GIT repetem a Fase 1 e
-    são ignoradas; só entram os hashes GIT e as faixas CPE_RANGE (range_type custom).
+    são ignoradas; só entram os hashes GIT. As faixas CPE_RANGE desses registros
+    (extracted_events) são a NVD, que a Fase 3 lê direto: também são ignoradas.
   - Pacotes de distro, Android (nível de patch) e Linux (convertido do CVE List) são
     ignorados.
   - Itens sem fixed e sem last_affected não são gravados.
@@ -41,9 +40,11 @@ Seleção por CVE (select_osv_ranges):
   - Faixa igual (introduced, fixed, last_affected) a uma já gravada por outra fonte não
     é repetida.
   - A mesma faixa vinda de várias fontes OSV fica uma vez: base nativa do ecossistema
-    > osv-ghsa > osv-bit > osv-cpe > osv-git.
-  - Reservas: osv-cpe só entra se o CVE não tiver nenhuma faixa não-GIT de outra fonte
-    nem de pacotes OSV; faixas GIT só entram se não houver nenhuma faixa não-GIT.
+    > osv-ghsa > osv-bit > osv-git. Itens nvd (reserva da Fase 3) não contam aqui.
+  - Reserva: faixas GIT só entram se não houver nenhuma faixa não-GIT do CVE List ou de
+    pacotes OSV. Itens nvd não derrubam o GIT: o hash da tag é o melhor dado para a
+    comparação entre tags, e a faixa da NVD é mais fraca (produto incerto, muitas
+    vezes só "até X").
 
 Autoteste sem rede: python scripts/osv_versions.py --selftest
 """
@@ -86,7 +87,6 @@ OSV_ECOSYSTEMS = (
 )
 
 SOURCE_GIT = "osv-git"
-SOURCE_CPE = "osv-cpe"
 SOURCE_GHSA = "osv-ghsa"
 SOURCE_BITNAMI = "osv-bit"
 
@@ -269,12 +269,10 @@ def _parse(rec: Any, result: OsvRecord) -> None:
                     for ev in extra.get("extracted_events") or ():
                         if not isinstance(ev, dict):
                             continue
-                        if ev.get("source") != "CPE_RANGE":
+                        if ev.get("source") == "CPE_RANGE":
+                            result.skipped["extracted_events|CPE_RANGE (vem da NVD)"] += 1
+                        else:
                             result.skipped[f"extracted_events|{ev.get('source')}"] += 1
-                            continue
-                        cpe_pairs, _, _ = _event_pairs(ev.get("range"))
-                        for intro, fixed, last in cpe_pairs:
-                            _add(result.ranges, result.skipped, "custom", intro, fixed, last, SOURCE_CPE)
                 continue
             if rtype not in ("SEMVER", "ECOSYSTEM"):
                 result.skipped[f"range_type|{rtype}"] += 1
@@ -304,8 +302,6 @@ def _parse(rec: Any, result: OsvRecord) -> None:
 def _priority(source: str) -> int:
     if source == SOURCE_GIT:
         return 4
-    if source == SOURCE_CPE:
-        return 3
     if source == SOURCE_BITNAMI:
         return 2
     if source == SOURCE_GHSA:
@@ -344,7 +340,9 @@ def _valid(items: Iterable[dict] | None) -> list[dict]:
 def select_osv_ranges(osv_items: Iterable[dict] | None, other_items: Iterable[dict] | None) -> list[dict]:
     """Itens do OSV a gravar num CVE, dados os itens que ele já tem de outras fontes."""
     others = _valid(other_items)
-    other_keys = {_key(i) for i in others}
+    # A NVD é reserva (Fase 3): faixa do OSV igual a uma nvd é gravada mesmo assim, e o
+    # passo nvd-versions tira os itens nvd quando o CVE ganha faixa de outra fonte.
+    other_keys = {_key(i) for i in others if i["source"] not in vd.NVD_SOURCES}
     best: dict[tuple, dict] = {}
     for item in sorted(_valid(osv_items), key=lambda i: (_priority(i["source"]), i["source"], i["range_type"])):
         key = _key(item)
@@ -353,15 +351,15 @@ def select_osv_ranges(osv_items: Iterable[dict] | None, other_items: Iterable[di
         best[key] = item
     chosen = list(best.values())
 
-    other_versions = any(i["range_type"] != "GIT" for i in others)
-    package = [i for i in chosen if i["range_type"] != "GIT" and i["source"] != SOURCE_CPE]
-    cpe = [i for i in chosen if i["source"] == SOURCE_CPE]
+    # nvd não conta: o hash da tag (osv-git) vale mais para a comparação que o "até X" da NVD.
+    other_versions = any(
+        i["range_type"] != "GIT" and i["source"] not in vd.NVD_SOURCES for i in others
+    )
+    package = [i for i in chosen if i["range_type"] != "GIT"]
     git = [i for i in chosen if i["range_type"] == "GIT"]
     if other_versions or package:
-        cpe = []
-    if other_versions or package or cpe:
         git = []
-    return vd.merge_ranges(package, cpe, git)
+    return vd.merge_ranges(package, git)
 
 
 # --- autoteste ---------------------------------------------------------------
@@ -428,8 +426,8 @@ def _selftest() -> None:
     assert go.ranges == [_r("SEMVER", "1.2.0", None, "1.4.2", "osv-go")], go.ranges
     assert go.skipped["faixa aberta"] == 2, go.skipped
 
-    # Registro convertido do CVE List (GIT): hashes como osv-git, CPE_RANGE como osv-cpe,
-    # AFFECTED_FIELD/CPE_STRING ignorados.
+    # Registro convertido do CVE List (GIT): hashes como osv-git; CPE_RANGE (é a NVD),
+    # AFFECTED_FIELD e CPE_STRING ignorados.
     conv = parse({
         "id": "CVE-2020-28912",
         "affected": [{
@@ -449,17 +447,17 @@ def _selftest() -> None:
     })
     assert conv.cve_ids == ["CVE-2020-28912"]
     assert conv.github_repos == ["https://github.com/mariadb/server"]
-    assert _r("custom", "10.2.0", "10.2.35", None, "osv-cpe") in conv.ranges, conv.ranges
-    assert not any(i["fixed"] == "9.9" or i["last_affected"] == "12.0.5" for i in conv.ranges)
-    assert sum(i["source"] == "osv-git" for i in conv.ranges) == 2
-    # Sem outra faixa: entra o CPE (reserva) e o GIT não.
-    sel = select_osv_ranges(conv.ranges, [])
-    assert {i["source"] for i in sel} == {"osv-cpe"} and len(sel) == 2, sel
-    # Com faixa do CVE List: nenhum dos dois.
+    assert all(i["source"] == "osv-git" for i in conv.ranges) and len(conv.ranges) == 2, conv.ranges
+    assert conv.skipped["extracted_events|CPE_RANGE (vem da NVD)"] == 2, conv.skipped
+    # Com faixa do CVE List: o GIT sai (reserva). Com faixa da NVD: o GIT fica.
     assert select_osv_ranges(conv.ranges, [_r("custom", None, "10.1.49", None, "cvelist")]) == []
-    # Com faixa de pacote OSV: o CPE sai.
+    assert select_osv_ranges(conv.ranges, [_r("custom", None, "10.1.49", None, "nvd")]) == conv.ranges
+    # Com faixa de pacote OSV: o GIT sai.
     sel = select_osv_ranges(conv.ranges + ghsa.ranges, [])
     assert [i["source"] for i in sel] == ["osv-ghsa"], sel
+    # Faixa de pacote igual a uma nvd é gravada (a nvd é reserva e sai no passo dela).
+    nvd_same = [dict(i, range_type="custom", source="nvd") for i in ghsa.ranges]
+    assert select_osv_ranges(ghsa.ranges, nvd_same) == ghsa.ranges
     # Só hashes: GIT entra como reserva; com GIT do CVE List, idem.
     only_git = [i for i in conv.ranges if i["range_type"] == "GIT"]
     assert len(select_osv_ranges(only_git, [])) == 2
