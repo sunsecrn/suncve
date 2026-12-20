@@ -35,6 +35,7 @@ CONFIDENCES = ("validada", "alta", "media", "baixa")
 KNOWN_SOURCES = (
     "cvelist",
     "cvelist-github-text",
+    "cvelist-adp",
     "osv-ghsa",
     "osv-pysec",
     "osv-go",
@@ -47,8 +48,12 @@ KNOWN_SOURCES = (
 )
 SOURCE_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 
+# Fontes da Fase 1 (CVE List V5). Republicar um CVE substitui só os itens delas
+# (setVersionData(..., replace_sources=CVELIST_SOURCES)); OSV/GHSA etc. ficam.
+CVELIST_SOURCES = frozenset({"cvelist", "cvelist-github-text", "cvelist-adp"})
+
 # Valores que contam como "sem versão".
-EMPTY_VERSIONS = frozenset({"0", "*", "n/a", "unspecified", ""})
+EMPTY_VERSIONS = frozenset({"0", "*", "n/a", "unspecified", "", "-", "unknown", "all"})
 
 RANGE_FIELDS = ("range_type", "introduced", "fixed", "last_affected", "source")
 COMPARE_FIELDS = ("url", "method", "confidence")
@@ -164,11 +169,15 @@ def exists_compare(items: Iterable[dict] | None) -> bool:
 
 def _selftest() -> None:
     # normalização
-    for empty in (None, "0", "*", "n/a", "N/A", "unspecified", "Unspecified", "", "  "):
+    for empty in (
+        None, "0", "*", "n/a", "N/A", "unspecified", "Unspecified", "", "  ", "-", "Unknown", "ALL",
+    ):
         assert normalize_version(empty) is None, empty
     assert normalize_version(" 3.8.3 ") == "3.8.3"
     assert normalize_version(0) is None
     assert normalize_version("0.1") == "0.1"
+    assert normalize_version("all-in-one-1.0") == "all-in-one-1.0"
+    assert CVELIST_SOURCES <= set(KNOWN_SOURCES)
 
     # make_range: só os 5 campos, normalizados
     r = make_range("SEMVER", "3.7.0", "3.8.3", None, "nvd")

@@ -115,12 +115,13 @@ chamada à **Git Trees API** do repositório `projectdiscovery/nuclei-templates`
 (sem clonar/baixar templates), guardando o link em `cves.list_nuclei`. Templates
 da **Wordfence** entram na mesma lista, marcados com `source: "wordfence"`.
 
-### Versões afetadas e comparação entre tags (Fase 0)
+### Versões afetadas e comparação entre tags
 
 A tabela `cves` tem quatro colunas para guardar, por CVE, a versão corrigida, a
-última vulnerável e o link de comparação entre as duas tags. Na Fase 0 elas
-existem mas **ainda não são preenchidas**: a coleta vem nas fases seguintes
-(1: CVE List/GHSA; 2: OSV; 3: resolvedor de tags com `git ls-remote`).
+última vulnerável e o link de comparação entre as duas tags. A Fase 0 criou a
+estrutura; a Fase 1 preenche `list_version_ranges` a partir do CVE List V5. As
+próximas fases trazem OSV/GHSA e o resolvedor de tags (`git ls-remote`), que
+preenche `list_version_compare`.
 
 | Coluna | Conteúdo |
 |---|---|
@@ -131,7 +132,8 @@ existem mas **ainda não são preenchidas**: a coleta vem nas fases seguintes
 
 - `range_type`: `SEMVER` · `ECOSYSTEM` · `GIT` · `custom`. `source` é uma lista
   aberta em kebab-case (`cvelist`, `osv-ghsa`, `nvd`…).
-- `"0"`, `"*"`, `"n/a"`, `"unspecified"` e `""` viram `null`. Por isso
+- `"0"`, `"*"`, `"n/a"`, `"unspecified"`, `""`, `"-"`, `"unknown"` e `"all"`
+  viram `null`. Por isso
   `introduced = null` significa "desde a primeira versão ou desconhecido".
 - `url` é `https://github.com/<owner>/<repo>/compare/<a>...<b>`. `method`:
   `osv-git-tag` · `versao-declarada` · `proxima-tag` · `tag-contains`.
@@ -141,19 +143,66 @@ existem mas **ainda não são preenchidas**: a coleta vem nas fases seguintes
   `insertCVE` usa UPSERT, então essas colunas (e nuclei, KEV, EPSS) não são
   zeradas quando um delta da cvelistV5 republica o CVE.
 - Limitação conhecida: um item de intervalo não diz a qual pacote ou produto
-  pertence.
+  pertence. Cada item descreve uma linha de versões por si (ex.: no kernel,
+  `6.17 → 7.2` é a linha principal e `6.18 → 6.18.39` a estável 6.18); não use a
+  união das faixas para decidir se uma versão de outra linha está afetada.
+
+#### Fase 1: faixas do CVE List V5
+
+`scripts/cvelist_versions.py` lê `containers.cna.affected[].versions` de cada
+registro (função pura, autoteste com `--selftest`). Fontes gravadas:
+
+| `source` | De onde vem |
+|---|---|
+| `cvelist` | bloco `cna` (inclui o texto `"All versions < V4.1.4"` da Siemens) |
+| `cvelist-github-text` | operadores em texto no campo `version` (`">= 20.8.0, < 22.7.7"`, CNA do GitHub) |
+| `cvelist-adp` | ADP da CISA, só quando o bloco `cna` não gerou nenhum item |
+
+- Entradas descartadas: `status: unknown`; `versionType` `rpm`/`deb`; versões
+  com formato de distro (`0:`, `.el9`, `+deb`…); itens de `affected[]` cujo
+  produto é uma distro (RHEL, Oracle Linux, Amazon Linux, Ubuntu, Debian,
+  Fedora, SUSE Linux). O filtro é pelo produto, não pelo fornecedor.
+- `lessThan` vira `fixed`, `lessThanOrEqual` vira `last_affected`, e
+  `changes[{at, status: unaffected}]` dá o `fixed`. Texto livre só é aceito com
+  exatamente uma versão, sem "after"/"+"/">=" e sem qualificador ("3.3 Service
+  Pack 1" não vira 3.3); no `lessThan`, "X or later" (Dell) é lido como a
+  correção X. `version` igual ao `lessThan` (Chrome) vale como "< X".
+- Versões não afetadas: `X ≤ "Y.*"` vira `introduced=Y, fixed=X`; `X ≤ "*"`
+  vira `fixed=X`; uma versão solta só vira `fixed` ao lado de uma faixa afetada.
+  A corrigida nunca é deduzida somando 1.
+- Faixas `GIT` (hashes) só entram quando o CVE não tem nenhuma outra faixa com
+  `fixed`/`last_affected` (evita duplicar o kernel Linux em hashes). Um
+  `versionType: git` com tags em vez de hashes vira `custom`.
+- `defaultStatus` é ignorado: só contam as entradas explícitas de `versions[]`.
+- Itens sem `fixed` nem `last_affected` não são gravados.
+
+Os deltas diários (passo `cves`) gravam as faixas de cada CVE republicado,
+substituindo só os itens das fontes `cvelist*`; itens de outras fontes ficam.
+No fim do passo, o log mostra quantos CVEs ganharam faixa e as entradas de
+versão não reconhecidas mais comuns. Para os CVEs que já estavam no banco há um
+backfill único, que o `db-snapshots.yml` roda logo depois de `cves`:
+
+```bash
+python scripts/create-manifest.py cvelist-versions --if-missing   # sai na hora se já foi feito
+python scripts/create-manifest.py cvelist-versions --cvelist-zip caminho/all_CVEs.zip  # zip local
+```
+
+Ele baixa o zip `all_CVEs`, lê os JSON sem extrair tudo e grava o marcador
+`cvelistV5-versions` na tabela `sources`.
 
 Para medir a linha de base (só leitura):
 
 ```bash
 python scripts/version_data.py --selftest                       # valida as regras do formato
+python scripts/cvelist_versions.py --selftest                   # valida o parser do CVE List
 python scripts/create-manifest.py version-baseline --cvelist-sample 0     # só o banco, sem rede
 python scripts/create-manifest.py version-baseline --cvelist-sample 20000 \
   --baseline-output data/version-baseline.json                  # + amostra da cvelistV5
 ```
 
 O `scan-metadata.json` de cada snapshot também traz `version_data`, com as
-contagens de `exists_version_ranges` e `exists_version_compare`.
+contagens de `exists_version_ranges` e `exists_version_compare` e o total de
+bytes de cada lista (`bytes_version_ranges`, `bytes_version_compare`).
 
 ### Snapshot manual (local)
 

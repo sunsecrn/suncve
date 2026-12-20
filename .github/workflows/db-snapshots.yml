@@ -98,6 +98,15 @@ jobs:
         run: |
           python scripts/create-manifest.py cves --year-auto
 
+      # Backfill único das faixas de versão do CVE List (Fase 1). Roda uma vez,
+      # grava o marcador sources.cvelistV5-versions e depois sai na hora; os
+      # deltas do passo anterior mantêm os dados atualizados.
+      - name: Backfill CVE List Version Ranges (once)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python scripts/create-manifest.py cvelist-versions --if-missing
+
       - name: Enrich from GitHub Advisory Database
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
