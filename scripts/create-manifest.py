@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import zipfile
+import lzma
 import gzip
 import sqlite3
 import os
@@ -49,6 +50,7 @@ _sys.path.insert(0, str(Path(__file__).resolve().parent))
 import version_data as vd  # noqa: E402
 from cvelist_versions import parse_cvelist_version_ranges  # noqa: E402
 import osv_versions  # noqa: E402
+import nvd_versions  # noqa: E402
 
 
 def derive_cve_title(raw_title: str | None, description: str | None) -> str:
@@ -6046,6 +6048,339 @@ class OsvVersions:
             print(f"[INFO] osv-versions: descartes mais comuns: {top}")
 
 
+class NvdVersions:
+    """
+    Fase 3: grava em list_version_ranges as faixas dos CPEs da NVD (source "nvd"),
+    lidas do espelho fkie-cad/nvd-json-data-feeds (regras em scripts/nvd_versions.py).
+
+    A NVD é reserva: só entra em CVE sem nenhuma faixa não-GIT de outra fonte, e
+    só os itens nvd são trocados. A cada execução, CVEs com itens nvd que passaram
+    a ter faixa de outra fonte perdem os itens nvd (sem rede).
+
+    Modos:
+      - dia a dia: lê CVE-modified.json.xz (o que mudou nos últimos 8 dias);
+      - completo: lê os arquivos por ano. Roda na primeira vez, com --full, quando a
+        última execução tem 7 dias ou mais (buraco na janela de 8 dias) ou quando a
+        última completa tem 30 dias ou mais. Um ano que falhar não é mexido, e o
+        marcador não avança (a próxima execução refaz a completa).
+
+    Cada arquivo só é gravado depois de lido inteiro e conferido (sha256 do .meta e
+    cve_count do cabeçalho).
+    """
+
+    PROJECT_ROOT = Path(__file__).parent.parent.absolute()
+    DATA_DIR = PROJECT_ROOT / "data"
+    SOURCE_NAME = "nvd-versions"
+    BASE_URL = "https://github.com/fkie-cad/nvd-json-data-feeds/releases/latest/download"
+    MODIFIED = "CVE-modified"
+    FIRST_YEAR = 1999
+    DELTA_WINDOW_DAYS = 7
+    FULL_EVERY_DAYS = 30
+    COMMIT_EVERY = 5000
+    ABSENT = "absent"  # arquivo não existe (404 / não está na pasta)
+
+    def run(self, db: "databaseSQLite", nvd_dir: Path | None = None, full: bool = False) -> None:
+        from collections import Counter
+
+        db.createTable()
+        t0 = time.time()
+        started = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        self.known = {row[0] for row in db.cursor.execute("SELECT cve_id FROM cves")}
+        before = self._counts(db)
+        self.skipped: Counter = Counter()
+        self.written: Counter = Counter()
+
+        work_dir = None
+        if nvd_dir is None:
+            self.DATA_DIR.mkdir(parents=True, exist_ok=True)
+            work_dir = Path(tempfile.mkdtemp(prefix="nvd-versions-", dir=self.DATA_DIR))
+        complete = False
+        mode, reason, feed_ts = "nenhum", "", None
+        try:
+            modified = self._fetch(self.MODIFIED, nvd_dir, work_dir)
+            if isinstance(modified, tuple):
+                try:
+                    feed_ts = nvd_versions.NvdFeed.read_header(modified[0]).get("timestamp")
+                except (OSError, ValueError, EOFError, lzma.LZMAError) as e:
+                    print(f"[WARN] nvd-versions: {self.MODIFIED} ilegível: {e}")
+                    modified = None
+            mode, reason = self._decideMode(db, feed_ts, full)
+            print(f"[INFO] nvd-versions: modo {mode} ({reason})")
+            if mode == "delta":
+                if isinstance(modified, tuple):
+                    results = self._readFeed(self.MODIFIED, *modified)
+                    if results is not None:
+                        self._write(db, results)
+                        complete = True
+            elif mode == "completo":
+                complete, year_ts = self._runFull(db, nvd_dir, work_dir)
+                feed_ts = feed_ts or year_ts
+        finally:
+            if work_dir is not None:
+                shutil.rmtree(work_dir, ignore_errors=True)
+
+        self._dropBlocked(db)
+        db.conn.commit()
+
+        if complete and feed_ts:
+            db.updateSource(
+                source_name=self.SOURCE_NAME,
+                last_verified=started,
+                last_updated=feed_ts,
+                last_release_file=self.MODIFIED if mode == "delta" else "completo",
+                base_release_file=feed_ts if mode == "completo" else None,
+            )
+        else:
+            print(
+                f"[WARN] nvd-versions: execução incompleta (modo {mode}); "
+                "marcador não avançou, a próxima execução tenta de novo"
+            )
+        self._report(before, self._counts(db), mode, time.time() - t0)
+
+    # --- modo -----------------------------------------------------------------
+
+    @staticmethod
+    def _parseTs(value) -> "datetime | None":
+        if not value or not isinstance(value, str):
+            return None
+        try:
+            ts = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+
+    def _decideMode(self, db: "databaseSQLite", feed_ts: str | None, full: bool) -> tuple[str, str]:
+        if full:
+            return "completo", "--full"
+        info = db.getSourceInfo(self.SOURCE_NAME)
+        if not info:
+            return "completo", "primeira carga"
+        now = self._parseTs(feed_ts)
+        if now is None:
+            return "nenhum", f"{self.MODIFIED} indisponível; só a limpeza da reserva"
+        last = self._parseTs(info.get("last_updated"))
+        if last is None or (now - last).days >= self.DELTA_WINDOW_DAYS:
+            return "completo", f"última execução em {info.get('last_updated')}: fora da janela de 8 dias"
+        last_full = self._parseTs(info.get("base_release_file"))
+        if last_full is None or (now - last_full).days >= self.FULL_EVERY_DAYS:
+            return "completo", f"última completa em {info.get('base_release_file')}"
+        return "delta", f"última execução em {info.get('last_updated')}"
+
+    # --- arquivos -------------------------------------------------------------
+
+    def _fetch(self, name: str, nvd_dir: Path | None, work_dir: Path | None):
+        """(caminho, sha256|None), ABSENT se o arquivo não existe, None se falhou."""
+        if nvd_dir is not None:
+            path = Path(nvd_dir) / f"{name}.json.xz"
+            if not path.is_file():
+                return self.ABSENT
+            meta = Path(nvd_dir) / f"{name}.meta"
+            sha = None
+            if meta.is_file():
+                sha = nvd_versions.parse_meta(meta.read_text(errors="replace")).get("sha256")
+            return path, sha
+        dest = work_dir / f"{name}.json.xz"
+        for attempt in (1, 2):
+            try:
+                meta_text = self._get_text(f"{self.BASE_URL}/{name}.meta")
+                if meta_text is None:
+                    return self.ABSENT
+                sha = nvd_versions.parse_meta(meta_text).get("sha256")
+                if not sha:
+                    raise ValueError(f"{name}.meta sem sha256")
+                download_to(f"{self.BASE_URL}/{name}.json.xz", dest)
+                return dest, sha
+            except Exception as e:  # rede: tenta de novo uma vez, depois desiste
+                print(f"[WARN] nvd-versions: falha ao baixar {name} (tentativa {attempt}): {e}")
+                dest.unlink(missing_ok=True)
+        return None
+
+    @staticmethod
+    def _get_text(url: str) -> str | None:
+        """Texto da URL; None se 404."""
+        resp = http_get(url, timeout=(30, 60))
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        return resp.text
+
+    def _readFeed(self, name: str, path: Path, sha: str | None) -> dict | None:
+        """{cve_id: itens nvd} dos CVEs do banco; None se o arquivo não conferir."""
+        from collections import Counter
+
+        results: dict[str, list[dict]] = {}
+        skipped: Counter = Counter()
+        feed = nvd_versions.NvdFeed(path, sha)
+        try:
+            for raw in feed:
+                rec = nvd_versions.parse_nvd_record(raw)
+                skipped.update(rec.skipped)
+                if rec.cve_id and rec.cve_id in self.known:
+                    results[rec.cve_id] = rec.ranges
+        except (OSError, ValueError, EOFError, lzma.LZMAError) as e:
+            print(f"[WARN] nvd-versions: {name} não conferiu, nada gravado dele: {e}")
+            return None
+        self.skipped.update(skipped)
+        print(
+            f"[INFO] nvd-versions: {name}: {feed.count} registros, "
+            f"{sum(1 for v in results.values() if v)} CVEs do banco com faixa"
+        )
+        return results
+
+    def _runFull(self, db: "databaseSQLite", nvd_dir: Path | None, work_dir: Path | None):
+        current_year = datetime.now(timezone.utc).year
+        complete = True
+        year_ts = None
+        stored_at_start = self._storedNvd(db)
+        for year in range(self.FIRST_YEAR, current_year + 1):
+            name = f"CVE-{year}"
+            fetched = self._fetch(name, nvd_dir, work_dir)
+            if fetched == self.ABSENT and year == current_year:
+                print(f"[INFO] nvd-versions: {name} ainda não existe (virada de ano)")
+                continue
+            if not isinstance(fetched, tuple):
+                print(f"[WARN] nvd-versions: {name} indisponível; CVEs desse ano não mexidos")
+                complete = False
+                continue
+            try:
+                results = self._readFeed(name, *fetched)
+                if results is None:
+                    complete = False
+                    continue
+                if not year_ts:
+                    try:
+                        year_ts = nvd_versions.NvdFeed.read_header(fetched[0]).get("timestamp")
+                    except (OSError, ValueError, EOFError, lzma.LZMAError):
+                        pass
+                # CVEs do ano com itens nvd que sumiram da NVD perdem os itens.
+                for cve_id in stored_at_start:
+                    if self._feedYear(cve_id) == year and cve_id not in results:
+                        results[cve_id] = []
+                self._write(db, results)
+            finally:
+                if work_dir is not None:
+                    fetched[0].unlink(missing_ok=True)
+        return complete, year_ts
+
+    def _feedYear(self, cve_id: str) -> int | None:
+        try:
+            return max(int(cve_id.split("-")[1]), self.FIRST_YEAR)
+        except (IndexError, ValueError):
+            return None
+
+    # --- gravação -------------------------------------------------------------
+
+    @staticmethod
+    def _storedNvd(db: "databaseSQLite") -> set[str]:
+        db.cursor.execute(
+            "SELECT cve_id FROM cves WHERE list_version_ranges LIKE ?",
+            ('%"source": "nvd"%',),
+        )
+        return {row[0] for row in db.cursor.fetchall()}
+
+    def _write(self, db: "databaseSQLite", results: dict) -> None:
+        stored = self._storedNvd(db)
+        targets = sorted(c for c, items in results.items() if items or c in stored)
+        for i, cve_id in enumerate(targets, 1):
+            current = db._loadJsonList(cve_id, "list_version_ranges") or []
+            others = [
+                r for r in current
+                if isinstance(r, dict) and r.get("source") not in vd.NVD_SOURCES
+            ]
+            chosen = nvd_versions.select_nvd_ranges(results[cve_id], others)
+            try:
+                db.setVersionData(cve_id, chosen, replace_sources=vd.NVD_SOURCES)
+            except ValueError as e:
+                print(f"[WARN] nvd-versions: {cve_id}: {e}")
+                continue
+            if chosen:
+                self.written["CVEs com item nvd"] += 1
+                self.written["itens nvd"] += len(chosen)
+            elif cve_id in stored:
+                self.written["CVEs com itens nvd removidos"] += 1
+            elif results[cve_id]:
+                self.written["CVEs com faixa de outra fonte (nvd fica de fora)"] += 1
+            if i % self.COMMIT_EVERY == 0:
+                db.conn.commit()
+        db.conn.commit()
+
+    def _dropBlocked(self, db: "databaseSQLite") -> None:
+        """Reserva: tira os itens nvd dos CVEs que ganharam faixa de outra fonte."""
+        dropped = 0
+        for cve_id in sorted(self._storedNvd(db)):
+            current = db._loadJsonList(cve_id, "list_version_ranges") or []
+            others = [
+                r for r in current
+                if isinstance(r, dict) and r.get("source") not in vd.NVD_SOURCES
+            ]
+            if nvd_versions.has_other_versions(others):
+                db.setVersionData(cve_id, [], replace_sources=vd.NVD_SOURCES)
+                dropped += 1
+        if dropped:
+            self.written["CVEs com nvd removido (outra fonte passou a ter faixa)"] += dropped
+
+    # --- relatório ------------------------------------------------------------
+
+    QUALITY_LABELS = {
+        "fixed": "com versão corrigida",
+        "last_affected": "só até X (last_affected)",
+        "git": "só hash GIT",
+    }
+
+    def _counts(self, db: "databaseSQLite") -> dict:
+        """Contagens separadas pela qualidade da faixa (vd.range_quality)."""
+        from collections import Counter
+
+        total: Counter = Counter()
+        nvd: Counter = Counter()
+        db.cursor.execute(
+            "SELECT list_version_ranges FROM cves WHERE list_version_ranges IS NOT NULL"
+        )
+        for (raw,) in db.cursor.fetchall():
+            try:
+                items = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(items, list):
+                continue
+            quality = vd.range_quality(items)
+            if quality:
+                total[quality] += 1
+            nvd_items = [
+                i for i in items
+                if isinstance(i, dict) and i.get("source") in vd.NVD_SOURCES
+            ]
+            if nvd_items:
+                nvd["nvd"] += 1
+                nvd_quality = vd.range_quality(nvd_items)
+                if nvd_quality:
+                    nvd[nvd_quality] += 1
+        out = {"CVEs com faixa": sum(total.values())}
+        for key, label in self.QUALITY_LABELS.items():
+            out[f"  {label}"] = total[key]
+        out["CVEs com item nvd"] = nvd["nvd"]
+        for key in ("fixed", "last_affected"):
+            out[f"  nvd {self.QUALITY_LABELS[key]}"] = nvd[key]
+        return out
+
+    def _report(self, before: dict, after: dict, mode: str, elapsed: float) -> None:
+        total = len(self.known) or 1
+        for label in before:
+            delta = after[label] - before[label]
+            share = f" = {100 * after[label] / total:.1f}%" if "nvd" not in label else ""
+            print(
+                f"[INFO] nvd-versions: {label}: {before[label]} -> {after[label]} "
+                f"({delta:+d}){share}"
+            )
+        print(f"[INFO] nvd-versions: porcentagens sobre {len(self.known)} CVEs do banco")
+        if self.written:
+            print(f"[INFO] nvd-versions: gravação: {dict(self.written.most_common())}")
+        if self.skipped:
+            top = ", ".join(f"{k}={v}" for k, v in self.skipped.most_common(15))
+            print(f"[INFO] nvd-versions: descartes mais comuns: {top}")
+        print(f"[INFO] nvd-versions: modo {mode}, {elapsed:.0f}s")
+
+
 class VersionBaseline:
     """
     Linha de base (só leitura) dos dados de versão — Fase 0.
@@ -6278,6 +6613,7 @@ def main() -> None:
             "version-baseline",
             "cvelist-versions",
             "osv-versions",
+            "nvd-versions",
             "manifest",
             "all",
         ],
@@ -6299,8 +6635,9 @@ def main() -> None:
             "'version-baseline' (read-only baseline of version/compare data; see --cvelist-sample), "
             "'cvelist-versions' (one-off backfill of list_version_ranges from the all_CVEs zip; see --if-missing), "
             "'osv-versions' (OSV: version ranges, GitHub repos of GIT ranges, WordPress plugins/themes), "
+            "'nvd-versions' (NVD CPE version ranges as a fallback; daily from CVE-modified, see --full), "
             "'manifest' (generate public/db/manifest.json), "
-            "'all' (cves+repos+advisories+pocs+nuclei+epss+osv-versions+wordpress+scan-manifests+osv-npm+npm+packagist+manifest)"
+            "'all' (cves+repos+advisories+pocs+nuclei+epss+osv-versions+nvd-versions+wordpress+scan-manifests+osv-npm+npm+packagist+manifest)"
         ),
     )
     parser.add_argument(
@@ -6315,7 +6652,7 @@ def main() -> None:
     parser.add_argument(
         "--source-db",
         default=None,
-        help="version-baseline / cvelist-versions / osv-versions: SQLite to use (default: data/source.sqlite)",
+        help="version-baseline / cvelist-versions / osv-versions / nvd-versions: SQLite to use (default: data/source.sqlite)",
     )
     parser.add_argument(
         "--if-missing",
@@ -6326,6 +6663,11 @@ def main() -> None:
         "--osv-dir",
         default=None,
         help="osv-versions: directory with local <ecosystem>.zip files instead of downloading them",
+    )
+    parser.add_argument(
+        "--nvd-dir",
+        default=None,
+        help="nvd-versions: directory with local CVE-YYYY.json.xz / CVE-modified.json.xz (and optional .meta) files",
     )
     parser.add_argument(
         "--cvelist-zip",
@@ -6424,7 +6766,7 @@ def main() -> None:
     parser.add_argument(
         "--full",
         action="store_true",
-        help="Force a full re-scan for the advisories command (backfill: create advisory-only CVEs missing from the DB instead of incremental)",
+        help="Force a full re-scan for the advisories command (backfill: create advisory-only CVEs missing from the DB instead of incremental) and a full load (all yearly files) for nvd-versions",
     )
 
     args = parser.parse_args()
@@ -6550,6 +6892,19 @@ def main() -> None:
         db = databaseSQLite(db_path)
         try:
             OsvVersions().run(db, osv_dir=Path(args.osv_dir) if args.osv_dir else None)
+        finally:
+            db.conn.close()
+
+    if args.command in ["nvd-versions", "all"]:
+        print("[INFO] Reading NVD CPE version ranges (fkie-cad/nvd-json-data-feeds)...")
+        db_path = Path(args.source_db) if args.source_db else CVElistV5.DATA_DIR / "source.sqlite"
+        db = databaseSQLite(db_path)
+        try:
+            NvdVersions().run(
+                db,
+                nvd_dir=Path(args.nvd_dir) if args.nvd_dir else None,
+                full=args.full,
+            )
         finally:
             db.conn.close()
 

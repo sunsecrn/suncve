@@ -4,7 +4,7 @@ Normalização e validação dos dados de versão dos CVEs (Fase 0).
 
 Define o formato dos itens gravados em `cves.list_version_ranges` e
 `cves.list_version_compare` e as regras dos flags `exists_version_*`. Toda fonte
-(fases 1–3) deve construir os itens por `make_range` / `make_compare` e gravar
+(fases 1–4) deve construir os itens por `make_range` / `make_compare` e gravar
 via `databaseSQLite.setVersionData`, que usa `merge_*` e `exists_*` daqui.
 
 Item de list_version_ranges (exatamente estes cinco campos):
@@ -41,7 +41,6 @@ KNOWN_SOURCES = (
     "osv-go",
     "osv-rustsec",
     "osv-git",
-    "osv-cpe",
     "osv-bit",
     "osv-wordpress",
     "nvd",
@@ -55,8 +54,12 @@ SOURCE_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 CVELIST_SOURCES = frozenset({"cvelist", "cvelist-github-text", "cvelist-adp"})
 
 # Fontes da Fase 2 (OSV): todas começam com este prefixo (osv-ghsa, osv-pysec, osv-git,
-# osv-cpe…). A cada execução o passo osv-versions substitui todos os itens delas.
+# osv-bit…). A cada execução o passo osv-versions substitui todos os itens delas.
 OSV_SOURCE_PREFIX = "osv-"
+
+# Fonte da Fase 3 (NVD, CPEs). Reserva: só entra em CVE sem faixa não-GIT de outra
+# fonte; o passo nvd-versions substitui só estes itens.
+NVD_SOURCES = frozenset({"nvd"})
 
 # Valores que contam como "sem versão".
 EMPTY_VERSIONS = frozenset({"0", "*", "n/a", "unspecified", "", "-", "unknown", "all"})
@@ -168,6 +171,32 @@ def exists_ranges(items: Iterable[dict] | None) -> bool:
     )
 
 
+def range_quality(items: Iterable[dict] | None) -> str | None:
+    """
+    Qualidade da informação de versão de um CVE, para relatórios:
+      "fixed"          alguma faixa não-GIT com versão corrigida;
+      "last_affected"  faixas não-GIT só com a última afetada ("até X");
+      "git"            só hashes GIT;
+      None             sem faixa.
+    """
+    kinds = set()
+    for i in items or ():
+        if not isinstance(i, dict):
+            continue
+        fixed = normalize_version(i.get("fixed")) is not None
+        last = normalize_version(i.get("last_affected")) is not None
+        if not (fixed or last):
+            continue
+        if i.get("range_type") == "GIT":
+            kinds.add("git")
+        else:
+            kinds.add("fixed" if fixed else "last_affected")
+    for kind in ("fixed", "last_affected", "git"):
+        if kind in kinds:
+            return kind
+    return None
+
+
 def exists_compare(items: Iterable[dict] | None) -> bool:
     """1 se há pelo menos um item de comparação."""
     return bool(list(items or ()))
@@ -186,6 +215,15 @@ def _selftest() -> None:
     assert CVELIST_SOURCES <= set(KNOWN_SOURCES)
     assert all(SOURCE_RE.match(s) for s in KNOWN_SOURCES)
     assert not any(s.startswith(OSV_SOURCE_PREFIX) for s in CVELIST_SOURCES)
+    assert NVD_SOURCES <= set(KNOWN_SOURCES) and not NVD_SOURCES & CVELIST_SOURCES
+    # range_quality
+    assert range_quality(None) is None and range_quality([{"fixed": None}]) is None
+    git = {"range_type": "GIT", "fixed": "abc1234", "last_affected": None}
+    last = {"range_type": "custom", "fixed": None, "last_affected": "3.1"}
+    fix = {"range_type": "SEMVER", "fixed": "3.2", "last_affected": None}
+    assert range_quality([git]) == "git"
+    assert range_quality([git, last]) == "last_affected"
+    assert range_quality([last, fix, git]) == "fixed"
 
     # make_range: só os 5 campos, normalizados
     r = make_range("SEMVER", "3.7.0", "3.8.3", None, "nvd")

@@ -101,6 +101,7 @@ fonte, por exemplo:
 python scripts/create-manifest.py cves              # base de CVEs (cvelistV5)
 python scripts/create-manifest.py advisories        # GitHub Advisory Database
 python scripts/create-manifest.py osv-versions      # OSV: faixas de versão, repos e WordPress
+python scripts/create-manifest.py nvd-versions      # NVD: faixas dos CPEs (reserva)
 python scripts/create-manifest.py pocs              # PoC-in-GitHub
 python scripts/create-manifest.py nuclei            # templates Nuclei
 python scripts/create-manifest.py wordfence-nuclei  # templates Nuclei da Wordfence
@@ -120,9 +121,10 @@ da **Wordfence** entram na mesma lista, marcados com `source: "wordfence"`.
 
 A tabela `cves` tem quatro colunas para guardar, por CVE, a versão corrigida, a
 última vulnerável e o link de comparação entre as duas tags. A Fase 0 criou a
-estrutura; a Fase 1 preenche `list_version_ranges` a partir do CVE List V5 e a
-Fase 2 completa com o OSV. A Fase 3 traz o resolvedor de tags (`git ls-remote`),
-que preenche `list_version_compare`.
+estrutura; a Fase 1 preenche `list_version_ranges` a partir do CVE List V5, a
+Fase 2 completa com o OSV e a Fase 3 com os CPEs da NVD, só onde nenhuma outra
+fonte tem faixa. A Fase 4 valida as faixas e traz o resolvedor de tags
+(`git ls-remote`), que preenche `list_version_compare`.
 
 | Coluna | Conteúdo |
 |---|---|
@@ -204,7 +206,6 @@ leitura ficam em `scripts/osv_versions.py` (função pura, autoteste com `--self
    | `source` | De onde vem |
    |---|---|
    | `osv-ghsa`, `osv-pysec`, `osv-go`, `osv-rustsec`, `osv-bit`, `osv-drupal`… | registros de pacotes (`osv-` + prefixo do id) |
-   | `osv-cpe` | faixas de CPE do NVD que o osv.dev guarda nos registros convertidos do CVE List (`extracted_events`, `CPE_RANGE`) |
    | `osv-git` | faixas `GIT` (hashes) desses mesmos registros |
 
    - Ecossistemas lidos: GIT, WordPress, npm, PyPI, Go, Maven, Packagist,
@@ -213,13 +214,18 @@ leitura ficam em `scripts/osv_versions.py` (função pura, autoteste com `--self
      convertido), Android (nível de patch, não tag) e OSS-Fuzz (sem CVE).
      Registros `MAL-*` e `withdrawn` são ignorados.
    - Os registros `CVE-*` do OSV são o CVE List convertido: as faixas de versão
-     deles repetem a Fase 1 e são ignoradas (inclusive as do WordPress).
+     deles repetem a Fase 1 e são ignoradas (inclusive as do WordPress). As
+     faixas de CPE que o osv.dev guarda neles (`extracted_events`, `CPE_RANGE`)
+     são a NVD, que a Fase 3 lê direto: também são ignoradas.
    - Faixa aberta só usa `last_known_affected_version_range` quando é `<= X`.
      `0.0.0-0` (RustSec) vale como `introduced = null`.
    - Faixa igual a uma já gravada pelo CVE List não é repetida; a mesma faixa em
-     várias fontes OSV fica uma vez (base nativa > `osv-ghsa` > `osv-bit`).
-   - Reservas: `osv-cpe` só entra quando o CVE não tem nenhuma outra faixa de
-     versão; `osv-git` só quando não há nenhuma faixa que não seja GIT.
+     várias fontes OSV fica uma vez (base nativa > `osv-ghsa` > `osv-bit`). Itens
+     `nvd` não contam nessa comparação, porque a NVD é reserva.
+   - Reserva: `osv-git` só entra quando não há nenhuma faixa que não seja GIT
+     do CVE List ou de pacotes do OSV. Faixa `nvd` não derruba o `osv-git`: o hash
+     da tag é o melhor dado para a comparação entre tags, e a faixa da NVD é mais
+     fraca (produto incerto, muitas vezes só "até X").
    - O hash `fixed` de uma faixa `GIT` do OSV é o commit da **tag** da versão
      corrigida, não o commit do patch. Por isso ele não entra em `list_commit`.
    - A cada execução os itens `osv-*` de cada CVE são substituídos pelos novos, e
@@ -241,6 +247,52 @@ dele.
 python scripts/create-manifest.py osv-versions                     # baixa os zips
 python scripts/create-manifest.py osv-versions --osv-dir pasta/    # usa pasta/<ecossistema>.zip
 python scripts/osv_versions.py --selftest                          # valida o parser do OSV
+```
+
+#### Fase 3: NVD
+
+O passo `nvd-versions` (no `db-snapshots.yml`, logo depois de `osv-versions`) lê
+as faixas dos CPEs (`configurations`) do espelho público da NVD no GitHub,
+[fkie-cad/nvd-json-data-feeds](https://github.com/fkie-cad/nvd-json-data-feeds), e
+grava em `list_version_ranges` com `source = "nvd"` e `range_type = "custom"`. As
+regras de leitura ficam em `scripts/nvd_versions.py` (autoteste com `--selftest`).
+
+- Do CPE vulnerável: `versionStartIncluding` vira `introduced`,
+  `versionEndExcluding` vira `fixed` e `versionEndIncluding` vira `last_affected`.
+  `versionStartExcluding` sozinho vira `introduced = null`.
+- Ficam de fora: versão exata sem faixa, `*` sem faixa, faixa só com início, CPE
+  não vulnerável (como "roda em Windows" ou o hardware de um firmware), nós com
+  `negate`, hardware (`cpe:2.3:h:`), as próprias distribuições Linux
+  (`debian_linux`, `ubuntu_linux`, `fedora`, `enterprise_linux`, SUSE/openSUSE,
+  Oracle e Amazon Linux) e CVEs rejeitadas. Softwares dessas empresas
+  (`debian:dpkg`…) e o kernel ficam.
+- **Reserva:** a NVD só entra em CVE sem nenhuma faixa não-GIT de outra fonte.
+  Só os itens `nvd` são trocados; nada das outras fontes muda. A cada execução,
+  CVEs com itens `nvd` que passaram a ter faixa de outra fonte (CVE List
+  republicado, OSV novo) perdem os itens `nvd`. Os hashes `osv-git` ficam ao
+  lado dos itens `nvd`.
+- Faixas iguais de produtos diferentes viram um item só. O item não diz o
+  produto: escolher o produto certo fica para a Fase 4.
+- **Dia a dia:** lê `CVE-modified.json.xz` (o que mudou nos últimos 8 dias).
+  **Carga completa** (um arquivo por ano, `CVE-YYYY.json.xz`, ~123 MB) na
+  primeira vez, com `--full`, quando a última execução tem 7 dias ou mais (buraco
+  na janela) ou quando a última completa tem 30 dias ou mais. O marcador fica em
+  `sources.nvd-versions` (`last_updated` = data do arquivo lido,
+  `base_release_file` = data da última completa).
+- Cada arquivo só é gravado depois de lido inteiro e conferido (sha256 do `.meta`
+  e `cve_count` do cabeçalho). Um ano que falhar não é mexido e o marcador não
+  avança: a próxima execução refaz a completa.
+- O log separa as CVEs com faixa pela qualidade da informação
+  (`version_data.range_quality`): com versão corrigida (`fixed`), só "até X"
+  (`last_affected`) ou só hash GIT, no total e nos itens `nvd`. Cerca de 58% das
+  CVEs que só têm `nvd` ficam em "até X", que costuma ser a última versão testada
+  quando a falha foi reportada, não a versão que corrigiu.
+
+```bash
+python scripts/create-manifest.py nvd-versions                     # dia a dia (ou completa, se precisar)
+python scripts/create-manifest.py nvd-versions --full              # força a carga completa
+python scripts/create-manifest.py nvd-versions --nvd-dir pasta/    # usa pasta/CVE-*.json.xz (+ .meta)
+python scripts/nvd_versions.py --selftest                          # valida o parser da NVD
 ```
 
 Para medir a linha de base (só leitura):

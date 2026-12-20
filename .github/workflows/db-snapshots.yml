@@ -120,6 +120,14 @@ jobs:
         run: |
           python scripts/create-manifest.py osv-versions
 
+      # Fase 3: faixas dos CPEs da NVD (espelho fkie-cad), só como reserva para CVEs
+      # sem faixa de outra fonte. Dia a dia lê o arquivo dos últimos 8 dias; carga
+      # completa na primeira vez, após buraco de 7+ dias ou a cada 30 dias.
+      # Depois do OSV, para já ver as faixas de pacote do dia.
+      - name: Enrich from NVD (version ranges)
+        run: |
+          python scripts/create-manifest.py nvd-versions
+
       - name: Enrich POCs from PoC-in-GitHub
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
