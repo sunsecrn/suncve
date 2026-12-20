@@ -544,7 +544,12 @@ function applyClientSchemaMigrations(db: SqlJsDatabase): void {
     // EPSS (empiricalsec/epss_scores): probabilidade de exploração em 30 dias.
     'ALTER TABLE cves ADD COLUMN epss REAL',
     'ALTER TABLE cves ADD COLUMN epss_percentile REAL',
-    'ALTER TABLE cves ADD COLUMN epss_date TEXT'
+    'ALTER TABLE cves ADD COLUMN epss_date TEXT',
+    // Versões afetadas/corrigidas e comparação entre tags (Fase 0).
+    'ALTER TABLE cves ADD COLUMN exists_version_ranges BOOLEAN DEFAULT 0',
+    'ALTER TABLE cves ADD COLUMN list_version_ranges TEXT',
+    'ALTER TABLE cves ADD COLUMN exists_version_compare BOOLEAN DEFAULT 0',
+    'ALTER TABLE cves ADD COLUMN list_version_compare TEXT'
   ];
   for (const sql of addColumns) {
     try {

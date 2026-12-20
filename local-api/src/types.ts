@@ -190,3 +190,22 @@ export interface NucleiTemplate {
   source?: string; // undefined = projectdiscovery, 'wordfence' = topscoder/nuclei-wordfence-cve
   [key: string]: unknown;
 }
+
+/** Item de cves.list_version_ranges (uma entrada por linha de release). */
+export interface VersionRange {
+  range_type: 'SEMVER' | 'ECOSYSTEM' | 'GIT' | 'custom';
+  /** null = desde a primeira versão ou desconhecido */
+  introduced: string | null;
+  fixed: string | null;
+  last_affected: string | null;
+  /** cvelist, osv-ghsa, nvd... (lista aberta, kebab-case) */
+  source: string;
+}
+
+/** Item de cves.list_version_compare: link de comparação entre duas tags. */
+export interface VersionCompare {
+  /** https://github.com/<owner>/<repo>/compare/<a>...<b> */
+  url: string;
+  method: 'osv-git-tag' | 'versao-declarada' | 'proxima-tag' | 'tag-contains';
+  confidence: 'validada' | 'alta' | 'media' | 'baixa';
+}

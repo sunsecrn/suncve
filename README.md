@@ -115,6 +115,46 @@ chamada à **Git Trees API** do repositório `projectdiscovery/nuclei-templates`
 (sem clonar/baixar templates), guardando o link em `cves.list_nuclei`. Templates
 da **Wordfence** entram na mesma lista, marcados com `source: "wordfence"`.
 
+### Versões afetadas e comparação entre tags (Fase 0)
+
+A tabela `cves` tem quatro colunas para guardar, por CVE, a versão corrigida, a
+última vulnerável e o link de comparação entre as duas tags. Na Fase 0 elas
+existem mas **ainda não são preenchidas**: a coleta vem nas fases seguintes
+(1: CVE List/GHSA; 2: OSV; 3: resolvedor de tags com `git ls-remote`).
+
+| Coluna | Conteúdo |
+|---|---|
+| `exists_version_ranges` | 1 se algum item de `list_version_ranges` tem `fixed` ou `last_affected` |
+| `list_version_ranges` | JSON: `[{"range_type", "introduced", "fixed", "last_affected", "source"}]` |
+| `exists_version_compare` | 1 se `list_version_compare` tem pelo menos um item |
+| `list_version_compare` | JSON: `[{"url", "method", "confidence"}]` |
+
+- `range_type`: `SEMVER` · `ECOSYSTEM` · `GIT` · `custom`. `source` é uma lista
+  aberta em kebab-case (`cvelist`, `osv-ghsa`, `nvd`…).
+- `"0"`, `"*"`, `"n/a"`, `"unspecified"` e `""` viram `null`. Por isso
+  `introduced = null` significa "desde a primeira versão ou desconhecido".
+- `url` é `https://github.com/<owner>/<repo>/compare/<a>...<b>`. `method`:
+  `osv-git-tag` · `versao-declarada` · `proxima-tag` · `tag-contains`.
+  `confidence`: `validada` · `alta` · `media` · `baixa`.
+- Toda escrita passa por `databaseSQLite.setVersionData`, que valida os itens com
+  `scripts/version_data.py`, remove duplicados e recalcula os `exists_*`. O
+  `insertCVE` usa UPSERT, então essas colunas (e nuclei, KEV, EPSS) não são
+  zeradas quando um delta da cvelistV5 republica o CVE.
+- Limitação conhecida: um item de intervalo não diz a qual pacote ou produto
+  pertence.
+
+Para medir a linha de base (só leitura):
+
+```bash
+python scripts/version_data.py --selftest                       # valida as regras do formato
+python scripts/create-manifest.py version-baseline --cvelist-sample 0     # só o banco, sem rede
+python scripts/create-manifest.py version-baseline --cvelist-sample 20000 \
+  --baseline-output data/version-baseline.json                  # + amostra da cvelistV5
+```
+
+O `scan-metadata.json` de cada snapshot também traz `version_data`, com as
+contagens de `exists_version_ranges` e `exists_version_compare`.
+
 ### Snapshot manual (local)
 
 Quando o `db-snapshots.yml` não cabe no limite de 6h do GitHub Actions (por

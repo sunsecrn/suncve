@@ -50,9 +50,9 @@ curl 'http://localhost:8787/api/stats/severity-distribution?period=30d'
 
 | Method & path | Description |
 |---|---|
-| `GET /api/health` | DB path, total CVEs, whether the nuclei column is present |
+| `GET /api/health` | DB path, total CVEs, whether the nuclei and version columns are present |
 | `GET /api/cves` | Filtered, paginated CVE search |
-| `GET /api/cves/:cveId` | Full CVE detail (scores, CWEs, affected, repos, references, exploits, commits, **nuclei**) |
+| `GET /api/cves/:cveId` | Full CVE detail (scores, CWEs, affected, repos, references, exploits, commits, **nuclei**, **version_ranges**, **version_compare**) |
 | `GET /api/cves/stats` | Global stats, or filtered stats when query params are given |
 | `GET /api/cves/filter-options` | Top 100 CWEs + top 50 languages |
 | `GET /api/repositories` | Filtered, paginated repository search |
@@ -120,5 +120,9 @@ at the server — `npx @modelcontextprotocol/inspector npx tsx src/mcp.ts`.
   built with the Nuclei enrichment step. On older snapshots without the
   `exists_nuclei`/`list_nuclei` columns they degrade gracefully (empty / no-op),
   and `/api/health` reports `has_nuclei_column: false`.
+- `version_ranges` / `version_compare` (and their `exists_version_*` flags) in
+  CVE detail come from the `list_version_*` columns (Phase 0: present but not
+  yet populated). On older snapshots without them they are `[]` / `false`, and
+  `/api/health` reports `has_version_columns: false`.
 - Query logic is a faithful port of the web app's SQLite hooks
   (`src/lib/sqlite/*`), so results match the UI for the same filters.
