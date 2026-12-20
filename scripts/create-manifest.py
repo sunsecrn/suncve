@@ -18,6 +18,7 @@ import tempfile
 from functools import lru_cache
 from pathlib import Path
 from datetime import datetime, timezone
+from typing import Iterable
 from urllib.parse import urlparse
 
 try:
@@ -39,12 +40,14 @@ try:
 except ModuleNotFoundError:
     BeautifulSoup = None  # type: ignore[assignment]
 
-# Módulo irmão (scripts/version_data.py): formato e validação dos dados de versão.
+# Módulos irmãos: scripts/version_data.py (formato e validação dos dados de versão)
+# e scripts/cvelist_versions.py (leitura das versões do CVE List V5).
 # Garante o import mesmo quando este arquivo é carregado de outro diretório.
 import sys as _sys
 
 _sys.path.insert(0, str(Path(__file__).resolve().parent))
 import version_data as vd  # noqa: E402
+from cvelist_versions import parse_cvelist_version_ranges  # noqa: E402
 
 
 def derive_cve_title(raw_title: str | None, description: str | None) -> str:
@@ -2208,26 +2211,39 @@ class databaseSQLite:
         cve_id: str,
         ranges: list[dict] | None = None,
         compares: list[dict] | None = None,
+        replace_sources: Iterable[str] | None = None,
     ) -> bool:
         """
         Único ponto de escrita de list_version_ranges / list_version_compare e dos
         flags exists_version_* (formato e regras em scripts/version_data.py).
 
         Mescla os itens novos com os já gravados (dedup + ordem estável) e recalcula
-        os exists_*. Itens novos inválidos levantam ValueError: construa-os com
-        vd.make_range / vd.make_compare. Retorna False se o CVE não existir.
+        os exists_*. Com `replace_sources`, os ranges já gravados dessas fontes são
+        removidos antes (ex.: o CVE List republicou o CVE com faixas corrigidas);
+        os de outras fontes ficam. Itens novos inválidos levantam ValueError:
+        construa-os com vd.make_range / vd.make_compare. Retorna False se o CVE
+        não existir.
         """
         current_ranges = self._loadJsonList(cve_id, "list_version_ranges")
         if current_ranges is None:
             return False
         current_compares = self._loadJsonList(cve_id, "list_version_compare") or []
 
-        merged_ranges = vd.merge_ranges(
-            self._validVersionItems(current_ranges, vd.coerce_range), ranges
-        )
-        merged_compares = vd.merge_compares(
-            self._validVersionItems(current_compares, vd.coerce_compare), compares
-        )
+        stored_ranges = self._validVersionItems(current_ranges, vd.coerce_range)
+        kept_ranges = stored_ranges
+        if replace_sources:
+            drop = set(replace_sources)
+            kept_ranges = [r for r in stored_ranges if r["source"] not in drop]
+        merged_ranges = vd.merge_ranges(kept_ranges, ranges)
+        stored_compares = self._validVersionItems(current_compares, vd.coerce_compare)
+        merged_compares = vd.merge_compares(stored_compares, compares)
+        if (
+            merged_ranges == stored_ranges
+            and len(stored_ranges) == len(current_ranges)
+            and merged_compares == stored_compares
+            and len(stored_compares) == len(current_compares)
+        ):
+            return True  # nada mudou: evita reescrever a linha (backfill/deltas)
         self.cursor.execute(
             """
             UPDATE cves SET
@@ -2350,6 +2366,144 @@ class CVElistV5:
     def __init__(self):
         print(f"[DEBUG] Project root: {self.PROJECT_ROOT}")
         print(f"[DEBUG] Data directory: {self.DATA_DIR}")
+
+    # ------------------------------------------------------------------ versões (Fase 1)
+
+    @staticmethod
+    def openAllCvesZip(zip_path: Path, work_dir: Path) -> tuple[zipfile.ZipFile, list[str]]:
+        """Abre o zip all_CVEs (que embrulha outro zip) e lista os JSON de CVE."""
+        outer = zipfile.ZipFile(zip_path)
+        inner_names = [n for n in outer.namelist() if n.endswith(".zip")]
+        if inner_names:
+            inner_path = work_dir / "cvelist_inner.zip"
+            with outer.open(inner_names[0]) as src, inner_path.open("wb") as dst:
+                shutil.copyfileobj(src, dst, length=1024 * 1024)
+            outer.close()
+            zf = zipfile.ZipFile(inner_path)
+        else:
+            zf = outer
+        names = [
+            n
+            for n in zf.namelist()
+            if n.endswith(".json") and Path(n).name.upper().startswith("CVE-")
+        ]
+        return zf, names
+
+    VERSIONS_MARKER = "cvelistV5-versions"
+
+    def runVersionBackfill(
+        self,
+        if_missing: bool = False,
+        zip_path: Path | None = None,
+        db_path: Path | None = None,
+        commit_every: int = 5000,
+    ) -> None:
+        """
+        Backfill único da Fase 1: lê as versões de todos os CVEs do zip all_CVEs e grava
+        em list_version_ranges dos CVEs que já estão no banco (substituindo só as fontes
+        cvelist, então é idempotente). Ao terminar, grava o marcador VERSIONS_MARKER na
+        tabela sources; com if_missing=True, sai na hora se o marcador já existir.
+        Os deltas diários mantêm os dados depois disso (convertJSONToSQLite).
+        """
+        db = databaseSQLite(db_path or self.SQLITE_DB)
+        try:
+            db.createTable()
+            marker = db.getSourceInfo(self.VERSIONS_MARKER)
+            if if_missing and marker:
+                print(
+                    f"[INFO] Backfill de versões já feito em {marker.get('last_updated')} "
+                    f"({self.VERSIONS_MARKER}); nada a fazer."
+                )
+                return
+
+            start_time = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            known = {row[0] for row in db.cursor.execute("SELECT cve_id FROM cves")}
+            print(f"[INFO] Backfill de versões para {len(known)} CVEs do banco")
+
+            work_dir = Path(tempfile.mkdtemp(prefix="cvelist-versions-", dir=self.DATA_DIR))
+            try:
+                if zip_path is None:
+                    url = self.listReleases().get("all_cves_url")
+                    if not url:
+                        raise SystemExit("[ERROR] URL do zip all_CVEs não encontrada na cvelistV5")
+                    zip_path = self.downloadFile(url, work_dir / "all_CVEs.zip")
+                    release_file = url
+                else:
+                    release_file = str(zip_path)
+
+                zf, names = self.openAllCvesZip(Path(zip_path), work_dir)
+                stats = self.newVersionStats()
+                processed = 0
+                with zf:
+                    for name in names:
+                        cve_id = Path(name).stem.upper()
+                        if cve_id not in known:
+                            continue
+                        try:
+                            data = json.loads(zf.read(name))
+                        except (KeyError, ValueError):
+                            continue
+                        self.applyVersionRanges(db, cve_id, data, stats)
+                        processed += 1
+                        if processed % commit_every == 0:
+                            db.conn.commit()
+                            print(f"[INFO] Versões: {processed} CVEs processados...")
+                db.conn.commit()
+                self.reportVersionStats(stats)
+            finally:
+                shutil.rmtree(work_dir, ignore_errors=True)
+
+            db.updateSource(
+                source_name=self.VERSIONS_MARKER,
+                last_verified=start_time,
+                last_updated=start_time,
+                last_release_file=release_file,
+                base_release_file=release_file,
+            )
+            print(f"[INFO] Marcador {self.VERSIONS_MARKER} gravado")
+        finally:
+            db.conn.close()
+
+    @staticmethod
+    def newVersionStats() -> dict:
+        from collections import Counter
+
+        return {"cves": 0, "with_ranges": 0, "items": 0, "unknown": Counter()}
+
+    @staticmethod
+    def applyVersionRanges(db: "databaseSQLite", cve_id: str | None, data: dict, stats: dict) -> None:
+        """
+        Lê as versões do registro do CVE List (scripts/cvelist_versions.py) e grava em
+        list_version_ranges, substituindo só os itens das fontes cvelist. Nunca levanta
+        exceção por dado ruim: o parser já é tolerante e um item inválido vira [WARN].
+        """
+        if not cve_id:
+            return
+        items, unknown = parse_cvelist_version_ranges(data)
+        stats["unknown"].update(unknown)
+        try:
+            if not db.setVersionData(cve_id, items, replace_sources=vd.CVELIST_SOURCES):
+                return
+        except ValueError as e:
+            print(f"[WARN] Versões de {cve_id} não gravadas: {e}")
+            return
+        stats["cves"] += 1
+        stats["items"] += len(items)
+        stats["with_ranges"] += int(vd.exists_ranges(items))
+
+    @staticmethod
+    def reportVersionStats(stats: dict, top: int = 20) -> None:
+        cves = stats["cves"]
+        pct = (100.0 * stats["with_ranges"] / cves) if cves else 0.0
+        print(
+            f"[INFO] Versões (CVE List): {stats['with_ranges']}/{cves} CVEs com faixa "
+            f"({pct:.1f}%), {stats['items']} itens"
+        )
+        if stats["unknown"]:
+            total = sum(stats["unknown"].values())
+            print(f"[INFO] Entradas de versão não reconhecidas: {total} (top {top}):")
+            for signature, count in stats["unknown"].most_common(top):
+                print(f"[INFO]   {count:>7}  {signature}")
 
     @staticmethod
     def _detect_release_asset_type(asset: dict) -> str | None:
@@ -2668,6 +2822,7 @@ class CVElistV5:
 
         imported = 0
         skipped = 0
+        version_stats = self.newVersionStats()
         for raw_id in cve_ids:
             cve_id = raw_id.strip().upper()
             if not cve_id:
@@ -2683,12 +2838,14 @@ class CVElistV5:
                     )
                     continue
                 db.insertCVE(formatted)
+                self.applyVersionRanges(db, formatted.get("cve_id"), data, version_stats)
                 imported += 1
                 db.conn.commit()
             except Exception as e:
                 skipped += 1
                 print(f"[WARN] Failed to import {cve_id}: {e}")
 
+        self.reportVersionStats(version_stats)
         db.updateSource(
             source_name="cvelistV5",
             last_verified=start_time,
@@ -2974,6 +3131,7 @@ class CVElistV5:
         batch_size = 1000
 
         skipped_incomplete = 0
+        version_stats = self.newVersionStats()
 
         for file_path in sorted(base_path.rglob("CVE*.json")):
             try:
@@ -3011,6 +3169,9 @@ class CVElistV5:
                             continue
 
                         db.insertCVE(formattedData, complement=complement)
+                        self.applyVersionRanges(
+                            db, formattedData.get("cve_id"), data, version_stats
+                        )
                         count += 1
 
                         if require_complete_cve and count >= target_complete_cves:
@@ -3060,6 +3221,7 @@ class CVElistV5:
 
         # Commit final
         db.conn.commit()
+        self.reportVersionStats(version_stats)
         if require_complete_cve:
             print(f"[INFO] Skipped incomplete CVEs: {skipped_incomplete}")
         print(f"[INFO] Total CVEs processed: {count}")
@@ -5739,26 +5901,6 @@ class VersionBaseline:
             "size": size,
         }
 
-    @staticmethod
-    def _openInnerZip(zip_path: Path, work_dir: Path) -> tuple[zipfile.ZipFile, list[str]]:
-        """Abre o zip all_CVEs (que embrulha outro zip) e lista os JSON de CVE."""
-        outer = zipfile.ZipFile(zip_path)
-        inner_names = [n for n in outer.namelist() if n.endswith(".zip")]
-        if inner_names:
-            inner_path = work_dir / "cvelist_inner.zip"
-            with outer.open(inner_names[0]) as src, inner_path.open("wb") as dst:
-                shutil.copyfileobj(src, dst, length=1024 * 1024)
-            outer.close()
-            zf = zipfile.ZipFile(inner_path)
-        else:
-            zf = outer
-        names = [
-            n
-            for n in zf.namelist()
-            if n.endswith(".json") and Path(n).name.upper().startswith("CVE-")
-        ]
-        return zf, names
-
     def measureCvelistSample(self, sample_size: int, seed: int = 20261220) -> dict:
         import random
 
@@ -5771,7 +5913,7 @@ class VersionBaseline:
         work_dir = Path(tempfile.mkdtemp(prefix="version-baseline-", dir=cvelist.DATA_DIR))
         try:
             zip_path = cvelist.downloadFile(url, work_dir / "all_CVEs.zip")
-            zf, names = self._openInnerZip(zip_path, work_dir)
+            zf, names = CVElistV5.openAllCvesZip(zip_path, work_dir)
             rng = random.Random(seed)
             sample = rng.sample(names, min(sample_size, len(names)))
 
@@ -5887,6 +6029,7 @@ def main() -> None:
             "missing-templates",
             "update-fixes",
             "version-baseline",
+            "cvelist-versions",
             "manifest",
             "all",
         ],
@@ -5906,6 +6049,7 @@ def main() -> None:
             "'packagist' (enrich repos with Packagist package metadata using the scanned name), "
             "'update-fixes' (recalculate commits_fix), "
             "'version-baseline' (read-only baseline of version/compare data; see --cvelist-sample), "
+            "'cvelist-versions' (one-off backfill of list_version_ranges from the all_CVEs zip; see --if-missing), "
             "'manifest' (generate public/db/manifest.json), "
             "'all' (cves+repos+advisories+pocs+nuclei+epss+wordpress+scan-manifests+osv-npm+npm+packagist+manifest)"
         ),
@@ -5922,7 +6066,17 @@ def main() -> None:
     parser.add_argument(
         "--source-db",
         default=None,
-        help="version-baseline: SQLite to measure (default: data/source.sqlite)",
+        help="version-baseline / cvelist-versions: SQLite to use (default: data/source.sqlite)",
+    )
+    parser.add_argument(
+        "--if-missing",
+        action="store_true",
+        help="cvelist-versions: skip when the backfill marker (sources.cvelistV5-versions) exists",
+    )
+    parser.add_argument(
+        "--cvelist-zip",
+        default=None,
+        help="cvelist-versions: use a local all_CVEs zip instead of downloading it",
     )
     parser.add_argument(
         "--baseline-output",
@@ -6194,6 +6348,13 @@ def main() -> None:
         ).run(
             cvelist_sample=args.cvelist_sample,
             output=Path(args.baseline_output) if args.baseline_output else None,
+        )
+
+    if args.command in ["cvelist-versions", "all"]:
+        CVElistV5().runVersionBackfill(
+            if_missing=args.if_missing or args.command == "all",
+            zip_path=Path(args.cvelist_zip) if args.cvelist_zip else None,
+            db_path=Path(args.source_db) if args.source_db else None,
         )
 
     if args.command in ["manifest", "all"]:
