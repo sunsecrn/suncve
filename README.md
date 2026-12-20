@@ -305,7 +305,10 @@ puras, autoteste com `--selftest`).
 
 - **Quem entra:** CVE com `exists_version_ranges = 1` e repositório GitHub em
   `cve_repositories` (sem PoC, sem `wordpress.org/…`, sem repo inexistente).
-- **Tags:** `git ls-remote --tags` (sem API). Cada tag vira esquema + versão:
+- **Tags:** `git ls-remote --tags` (sem API, timeout de 10 min; o kernel às vezes
+  passa de 5). O git usa o `GITHUB_TOKEN` (no CI) ou o token do `gh` logado: sem
+  token, o GitHub responde 401 depois de muitos pedidos. Erro de rede mantém os
+  pares já validados. Cada tag vira esquema + versão:
   `v3.8.3`, `gnutls_3_8_3`, `nome-1.2.3`, `pkg@1.2.3`, ImageMagick `7.1.1-41`,
   OpenSSL `1_1_1w`, minio `RELEASE.2026-03-17T21-25-16Z`, ffmpeg `n7.0.1`. O nível
   de patch numerado (magento `2.4.4-p2`, checkmk `v2.2.0p20`, OpenSSH `V_9_8_P1`) e

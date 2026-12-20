@@ -90,6 +90,7 @@ class TagVersion:
     nums: tuple  # componentes numéricos, sem zeros à direita
     pre: str  # "" para estável; senão o marcador normalizado ("rc1", "beta3")
     width: int  # nº de componentes como escritos (desempate)
+    numbered: bool = False  # último número veio de "-p2"/"_P1"/"-ga108"
 
     @property
     def stable(self) -> bool:
@@ -132,6 +133,7 @@ def parse_version_text(text: str) -> TagVersion | None:
         return None
     pre = ""
     suffix = ""
+    numbered = False
     if rest:
         if _LETTER_RE.match(rest):
             nums.append(ord(rest) - 96)
@@ -142,6 +144,7 @@ def parse_version_text(text: str) -> TagVersion | None:
         elif _NUMBERED_RE.match(rest):
             word, n = _NUMBERED_RE.match(rest).groups()
             nums.append(int(n))
+            numbered = True
             if word not in _PATCH_LEVEL:
                 suffix = "-" + word
         else:
@@ -151,6 +154,7 @@ def parse_version_text(text: str) -> TagVersion | None:
         nums=_strip_zeros(tuple(nums)),
         pre=pre,
         width=len(nums),
+        numbered=numbered,
     )
 
 
@@ -209,6 +213,12 @@ class TagIndex:
         out = []
         for scheme, lst in self.by_scheme.items():
             hits = [t for t in lst if t.version.nums == v.nums and t.version.pre == v.pre]
+            if not hits and not v.numbered:
+                # A fonte diz "7.9" e a tag é V_7_9_P1 (ou 7.4.0 e 7.4.0-ga1): vale o
+                # menor patch numerado daquela versão.
+                hits = [t for t in lst if t.version.numbered and t.version.pre == v.pre
+                        and _strip_zeros(t.version.nums[:-1]) == v.nums]
+                hits = [t for t in hits if t.version.order == min(h.version.order for h in hits)]
             if hits:
                 # Mesmo nº de componentes que a versão declarada, se houver.
                 hits.sort(key=lambda t: (t.version.width != v.width, t.name))
@@ -608,12 +618,19 @@ def _selftest() -> None:
     assert _urls(build_pairs([_r("2.4.4")], idx)) == ["2.4.3...2.4.4"]
     idx = TagIndex.from_ls_remote(_ls("v2.2.0", "v2.2.0p19", "v2.2.0p20", "v2.3.0"))
     assert _urls(build_pairs([_r("2.2.0p20")], idx)) == ["v2.2.0p19...v2.2.0p20"]
-    idx = TagIndex.from_ls_remote(_ls("V_9_7_P1", "V_9_8_P1"))
+    idx = TagIndex.from_ls_remote(_ls("V_9_7_P1", "V_9_8_P1", "V_9_8_P2"))
     assert _urls(build_pairs([_r("9.8p1")], idx)) == ["V_9_7_P1...V_9_8_P1"]
+    # A fonte diz só "9.8": vale o menor patch numerado (V_9_8_P1)
+    assert _urls(build_pairs([_r("9.8")], idx)) == ["V_9_7_P1...V_9_8_P1"]
+    # Com a versão simples presente, ela vence (2.4.4, não 2.4.4-p1)
+    idx = TagIndex.from_ls_remote(_ls("2.4.3", "2.4.4", "2.4.4-p1"))
+    assert _urls(build_pairs([_r("2.4.4")], idx)) == ["2.4.3...2.4.4"]
     # GA numerado (liferay 7.4.3.108-ga108): o sufixo é "-ga", o número é componente
     idx = TagIndex.from_ls_remote(_ls("7.4.3.107-ga107", "7.4.3.108-ga108"))
     assert idx.by_name["7.4.3.108-ga108"].version.scheme == ("", ".", "-ga")
     assert _urls(build_pairs([_r("7.4.3.108-ga108")], idx)) == ["7.4.3.107-ga107...7.4.3.108-ga108"]
+    idx = TagIndex.from_ls_remote(_ls("7.3.7-ga8", "7.4.0-ga1"))
+    assert _urls(build_pairs([_r("7.4.0")], idx)) == ["7.3.7-ga8...7.4.0-ga1"]
     # Hash do OSV num commit com rc e final (mattermost v4.1.2-rc1 = v4.1.2): vale a final
     same = hashlib.sha1(b"c412").hexdigest()
     ls = _ls("v4.1.1") + f"\n{same}\trefs/tags/v4.1.2-rc1\n{same}\trefs/tags/v4.1.2"

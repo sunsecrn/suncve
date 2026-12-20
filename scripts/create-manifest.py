@@ -12,6 +12,7 @@ import time
 import socket
 import shutil
 import hashlib
+import base64
 import ipaddress
 import html
 import subprocess
@@ -6468,7 +6469,7 @@ class VersionCompares:
 
     PROJECT_ROOT = Path(__file__).parent.parent.absolute()
     DATA_DIR = PROJECT_ROOT / "data"
-    LS_TIMEOUT = 300  # torvalds/linux leva ~90 s
+    LS_TIMEOUT = 600  # torvalds/linux leva ~90 s, às vezes passa de 300 s
     FETCH_TIMEOUT = 600
     FETCH_ATTEMPTS = 3
     FETCH_BACKOFF = (5, 20)
@@ -6575,7 +6576,7 @@ class VersionCompares:
              stdin: str | None = None) -> tuple[int, str, str]:
         import signal
 
-        env = {**os.environ, **self.GIT_ENV}
+        env = {**os.environ, **self.GIT_ENV, **self._auth_env}
         proc = subprocess.Popen(
             ["git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", *args],
             cwd=cwd, env=env, text=True, errors="replace",
@@ -6592,6 +6593,48 @@ class VersionCompares:
             proc.communicate()
             return -1, "", f"timeout de {timeout}s"
         return proc.returncode, out, err
+
+    _auth_env: dict = {}
+
+    @staticmethod
+    def _github_token() -> str:
+        """GITHUB_TOKEN/GH_TOKEN do ambiente (CI e manual-db-snapshot.sh); fora deles,
+        o token do gh logado. Vazio: acesso anônimo."""
+        token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
+        if not token and shutil.which("gh"):
+            try:
+                token = subprocess.run(["gh", "auth", "token"], capture_output=True,
+                                       text=True, timeout=20).stdout.strip()
+            except (OSError, subprocess.SubprocessError):
+                token = ""
+        return token
+
+    def _setAuth(self) -> None:
+        """O GitHub responde 401 ao git anônimo depois de muitos pedidos (o git tenta
+        de novo sem credencial e falha com "expected flush after ref listing").
+        Com token o limite é bem maior. O cabeçalho vai pelo ambiente (GIT_CONFIG_*),
+        não pela linha de comando, e só para https://github.com/."""
+        token = self._github_token()
+        if not token:
+            print("[WARN] version-compare: sem GITHUB_TOKEN nem gh logado; git anônimo "
+                  "(sujeito a 401 do GitHub). Rode: gh auth login", flush=True)
+            self._auth_env = {}
+            return
+        basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        self._auth_env = {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+            "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic}",
+        }
+        # Token inválido faria todo repo parecer inacessível ("authentication
+        # failed"); testa num repo público antes de usar.
+        rc, _o, err = self._git(["ls-remote", "https://github.com/git/git.git", "HEAD"], 60)
+        if rc != 0:
+            print("[WARN] version-compare: o token do GitHub foi recusado pelo git "
+                  f"({(err.strip().splitlines() or [''])[-1][:120]}); git anônimo", flush=True)
+            self._auth_env = {}
+            return
+        print("[INFO] version-compare: git autenticado com token do GitHub", flush=True)
 
     @staticmethod
     def _gone(err: str) -> bool:
@@ -6836,6 +6879,7 @@ class VersionCompares:
         t0 = time.time()
         now = datetime.now(timezone.utc)
         now_iso = now.isoformat()
+        self._setAuth()
         before = db.cursor.execute(
             "SELECT COUNT(*) FROM cves WHERE exists_version_compare = 1").fetchone()[0]
         work = self._loadWork(db, only_repos)
@@ -6919,7 +6963,13 @@ class VersionCompares:
             shutil.rmtree(tmp_root, ignore_errors=True)
         db.conn.commit()
 
-        written = self._writeCompares(db, work, partial=bool(only_repos))
+        write_work = work
+        if only_repos:
+            # A lista de uma CVE junta todos os repos dela: numa rodada parcial,
+            # os outros repos das CVEs tocadas entram (do cache) para não sumirem.
+            cves = {w["cve"] for w in work.values()}
+            write_work = {k: w for k, w in self._loadWork(db, None).items() if w["cve"] in cves}
+        written = self._writeCompares(db, write_work, partial=bool(only_repos))
         db.conn.commit()
         after = db.cursor.execute(
             "SELECT COUNT(*) FROM cves WHERE exists_version_compare = 1").fetchone()[0]
