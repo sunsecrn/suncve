@@ -100,6 +100,7 @@ fonte, por exemplo:
 ```bash
 python scripts/create-manifest.py cves              # base de CVEs (cvelistV5)
 python scripts/create-manifest.py advisories        # GitHub Advisory Database
+python scripts/create-manifest.py osv-versions      # OSV: faixas de versão, repos e WordPress
 python scripts/create-manifest.py pocs              # PoC-in-GitHub
 python scripts/create-manifest.py nuclei            # templates Nuclei
 python scripts/create-manifest.py wordfence-nuclei  # templates Nuclei da Wordfence
@@ -119,9 +120,9 @@ da **Wordfence** entram na mesma lista, marcados com `source: "wordfence"`.
 
 A tabela `cves` tem quatro colunas para guardar, por CVE, a versão corrigida, a
 última vulnerável e o link de comparação entre as duas tags. A Fase 0 criou a
-estrutura; a Fase 1 preenche `list_version_ranges` a partir do CVE List V5. As
-próximas fases trazem OSV/GHSA e o resolvedor de tags (`git ls-remote`), que
-preenche `list_version_compare`.
+estrutura; a Fase 1 preenche `list_version_ranges` a partir do CVE List V5 e a
+Fase 2 completa com o OSV. A Fase 3 traz o resolvedor de tags (`git ls-remote`),
+que preenche `list_version_compare`.
 
 | Coluna | Conteúdo |
 |---|---|
@@ -189,6 +190,58 @@ python scripts/create-manifest.py cvelist-versions --cvelist-zip caminho/all_CVE
 
 Ele baixa o zip `all_CVEs`, lê os JSON sem extrair tudo e grava o marcador
 `cvelistV5-versions` na tabela `sources`.
+
+#### Fase 2: OSV
+
+O passo `osv-versions` (no `db-snapshots.yml`, logo depois de `advisories`) baixa
+os zips do OSV por ecossistema
+(`https://osv-vulnerabilities.storage.googleapis.com/<ecossistema>/all.zip`, ~620 MB
+no total) e, só para CVEs que já estão no banco, faz três coisas. As regras de
+leitura ficam em `scripts/osv_versions.py` (função pura, autoteste com `--selftest`).
+
+1. **Faixas de versão** em `list_version_ranges`:
+
+   | `source` | De onde vem |
+   |---|---|
+   | `osv-ghsa`, `osv-pysec`, `osv-go`, `osv-rustsec`, `osv-bit`, `osv-drupal`… | registros de pacotes (`osv-` + prefixo do id) |
+   | `osv-cpe` | faixas de CPE do NVD que o osv.dev guarda nos registros convertidos do CVE List (`extracted_events`, `CPE_RANGE`) |
+   | `osv-git` | faixas `GIT` (hashes) desses mesmos registros |
+
+   - Ecossistemas lidos: GIT, WordPress, npm, PyPI, Go, Maven, Packagist,
+     RubyGems, NuGet, crates.io, Hex, Pub, GitHub Actions, SwiftURL, Hackage, opam,
+     Julia e Bitnami. Ficam de fora distros, Linux (é o próprio CVE List
+     convertido), Android (nível de patch, não tag) e OSS-Fuzz (sem CVE).
+     Registros `MAL-*` e `withdrawn` são ignorados.
+   - Os registros `CVE-*` do OSV são o CVE List convertido: as faixas de versão
+     deles repetem a Fase 1 e são ignoradas (inclusive as do WordPress).
+   - Faixa aberta só usa `last_known_affected_version_range` quando é `<= X`.
+     `0.0.0-0` (RustSec) vale como `introduced = null`.
+   - Faixa igual a uma já gravada pelo CVE List não é repetida; a mesma faixa em
+     várias fontes OSV fica uma vez (base nativa > `osv-ghsa` > `osv-bit`).
+   - Reservas: `osv-cpe` só entra quando o CVE não tem nenhuma outra faixa de
+     versão; `osv-git` só quando não há nenhuma faixa que não seja GIT.
+   - O hash `fixed` de uma faixa `GIT` do OSV é o commit da **tag** da versão
+     corrigida, não o commit do patch. Por isso ele não entra em `list_commit`.
+   - A cada execução os itens `osv-*` de cada CVE são substituídos pelos novos, e
+     os de CVEs que saíram do OSV são removidos. Se algum zip não baixar, as
+     faixas não são mexidas naquela execução.
+2. **Repositórios GitHub das faixas GIT**: cada `repo` do GitHub vira um vínculo
+   em `cve_repositories` com `relation_type = 'osv-git'`. Repositório novo fica
+   pendente para o passo `repos` verificar. Outros hosts (git.kernel.org,
+   GitLab…) ficam de fora.
+3. **WordPress pelo slug**: `WordPress:Plugin` liga a CVE a
+   `wordpress.org/plugins/<slug>` e `WordPress:Theme` a
+   `wordpress.org/themes/<slug>` (mesmo `ecosystem = 'wordpress'`), com
+   `relation_type = 'package'`. O passo `wordpress` só traz métricas de plugins.
+
+Os vínculos só acrescentam: um vínculo que já existia mantém o `relation_type`
+dele.
+
+```bash
+python scripts/create-manifest.py osv-versions                     # baixa os zips
+python scripts/create-manifest.py osv-versions --osv-dir pasta/    # usa pasta/<ecossistema>.zip
+python scripts/osv_versions.py --selftest                          # valida o parser do OSV
+```
 
 Para medir a linha de base (só leitura):
 
