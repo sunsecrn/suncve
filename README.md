@@ -102,6 +102,7 @@ python scripts/create-manifest.py cves              # base de CVEs (cvelistV5)
 python scripts/create-manifest.py advisories        # GitHub Advisory Database
 python scripts/create-manifest.py osv-versions      # OSV: faixas de versão, repos e WordPress
 python scripts/create-manifest.py nvd-versions      # NVD: faixas dos CPEs (reserva)
+python scripts/create-manifest.py version-compare   # tags → links de comparação validados
 python scripts/create-manifest.py pocs              # PoC-in-GitHub
 python scripts/create-manifest.py nuclei            # templates Nuclei
 python scripts/create-manifest.py wordfence-nuclei  # templates Nuclei da Wordfence
@@ -123,8 +124,8 @@ A tabela `cves` tem quatro colunas para guardar, por CVE, a versão corrigida, a
 última vulnerável e o link de comparação entre as duas tags. A Fase 0 criou a
 estrutura; a Fase 1 preenche `list_version_ranges` a partir do CVE List V5, a
 Fase 2 completa com o OSV e a Fase 3 com os CPEs da NVD, só onde nenhuma outra
-fonte tem faixa. A Fase 4 valida as faixas e traz o resolvedor de tags
-(`git ls-remote`), que preenche `list_version_compare`.
+fonte tem faixa. A Fase 4 acha as tags no repositório (`git ls-remote`), monta o
+par "anterior → corrigida", valida e preenche `list_version_compare`.
 
 | Coluna | Conteúdo |
 |---|---|
@@ -138,9 +139,10 @@ fonte tem faixa. A Fase 4 valida as faixas e traz o resolvedor de tags
 - `"0"`, `"*"`, `"n/a"`, `"unspecified"`, `""`, `"-"`, `"unknown"` e `"all"`
   viram `null`. Por isso
   `introduced = null` significa "desde a primeira versão ou desconhecido".
-- `url` é `https://github.com/<owner>/<repo>/compare/<a>...<b>`. `method`:
-  `osv-git-tag` · `versao-declarada` · `proxima-tag` · `tag-contains`.
-  `confidence`: `validada` · `alta` · `media` · `baixa`.
+- `url` é `https://github.com/<owner>/<repo>/compare/<anterior>...<corrigida>`.
+  `method` diz como a corrigida foi achada: `osv-git-tag` · `versao-declarada` ·
+  `proxima-tag` · `tag-contains`. `confidence` é a evidência que validou o par, da mais forte para
+  a mais fraca: `commit` · `osv-tag` · `mencao` · `estrutural` (ver Fase 4).
 - Toda escrita passa por `databaseSQLite.setVersionData`, que valida os itens com
   `scripts/version_data.py`, remove duplicados e recalcula os `exists_*`. O
   `insertCVE` usa UPSERT, então essas colunas (e nuclei, KEV, EPSS) não são
@@ -293,6 +295,73 @@ python scripts/create-manifest.py nvd-versions                     # dia a dia (
 python scripts/create-manifest.py nvd-versions --full              # força a carga completa
 python scripts/create-manifest.py nvd-versions --nvd-dir pasta/    # usa pasta/CVE-*.json.xz (+ .meta)
 python scripts/nvd_versions.py --selftest                          # valida o parser da NVD
+```
+
+#### Fase 4: comparação entre tags
+
+O passo `version-compare` (no `db-snapshots.yml`, depois de `update-fixes`)
+preenche `list_version_compare`. Regras em `scripts/version_compare.py` (funções
+puras, autoteste com `--selftest`).
+
+- **Quem entra:** CVE com `exists_version_ranges = 1` e repositório GitHub em
+  `cve_repositories` (sem PoC, sem `wordpress.org/…`, sem repo inexistente).
+- **Tags:** `git ls-remote --tags` (sem API). Cada tag vira esquema + versão:
+  `v3.8.3`, `gnutls_3_8_3`, `nome-1.2.3`, `pkg@1.2.3`, ImageMagick `7.1.1-41`,
+  OpenSSL `1_1_1w`, minio `RELEASE.2026-03-17T21-25-16Z`. `3.5` e `3.5.0` são a
+  mesma versão; rc/beta/alpha/pre/dev são pré-release. Esquemas cujas tags apontam
+  para o mesmo commit (`mysql-8.0.46` = `mysql-cluster-8.0.46`) contam como um só.
+- **Par:** head = tag da versão corrigida; base = a maior versão estável menor
+  que ela, no mesmo esquema (ordem de versão, não de data). A corrigida é o
+  `fixed` declarado (`versao-declarada`), a tag cujo commit é o hash GIT `fixed`
+  do OSV (`osv-git-tag`) ou, com só `last_affected`, a primeira tag estável
+  depois dela (`proxima-tag`; nunca soma 1). Sem par por essas rotas, mas com
+  commit de correção (link em `list_commit` ou hash GIT), a corrigida é a menor tag
+  estável que contém o commit (`tag-contains`).
+  - GnuTLS corrigida em 3.8.3 → `compare/3.8.2...3.8.3`. Última afetada 3.4.4 e
+    próxima tag 3.5.0 → `compare/3.4.4...3.5.0`.
+  - Uma correção por linha de release: backport em 2.4.10 e 3.1.2 dá
+    `2.4.9...2.4.10` e `3.1.1...3.1.2`. Corrigida que abre linha nova (3.5.0) tem
+    como base a última da linha anterior.
+  - `fixed` vence `last_affected`; se houver tag entre a última afetada e a
+    corrigida, a base é a tag logo antes da corrigida e a divergência vai para o
+    log. Fontes divergentes na mesma linha: OSV > CVE List > NVD (empate: a menor
+    corrigida). No máximo 10 pares por CVE e repositório.
+  - Sem corrigida nem tag depois da última afetada: nenhum par.
+- **Validação:** clone só de commits (`git fetch --filter=tree:0 --no-tags`, só
+  as tags dos pares; todas as tags quando há `tag-contains`), apagado no fim. As
+  provas usam `git log base..head`, os mesmos commits que a comparação de três
+  pontos do GitHub mostra, mesmo quando a base não é ancestral da head (tags em
+  branches de release). A `confidence` é a evidência mais forte:
+  1. `commit`: um commit de correção da CVE (link `…/commit/<sha>` do mesmo repo
+     em `list_commit` ou hash GIT `fixed`) está em `base..head`;
+  2. `osv-tag`: o commit da head é o hash GIT `fixed` do OSV;
+  3. `mencao`: uma mensagem de commit em `base..head` cita o ID da CVE ou um ID
+     GHSA das referências dela;
+  4. `estrutural`: nenhuma das anteriores, mas a base é ancestral da head, o
+     repositório é da própria CVE (`fix_commit`, `osv-git`, `package` ou o repo
+     que publicou o advisory em `/security/advisories/`; não só `referenced`) e a
+     versão casou com um único commit de tag.
+  Sem evidência, o par não é gravado.
+- **Cache (`url_cache`, coluna `kind`):** as linhas da checagem de exploit são
+  `kind = 'exploit'`. A Fase 4 grava `tags` (repositório e data do último
+  ls-remote), `compare-cve` (`https://github.com/o/r#CVE-X`: resultado, impressão
+  digital da entrada e pares montados) e `compare`
+  (`…/compare/a...b#CVE-X`: evidência). Positivo vale para sempre; uma CVE só é
+  refeita quando a faixa, os commits ou as relações mudam, ou quando um negativo
+  vence: tag não encontrada ou sem correção em 14 dias, sem prova em 30, erro em
+  2. Mudar a regra (`RULES_VERSION`) refaz os negativos. O ls-remote só roda nos
+  repositórios com CVE pendente.
+- Depois da rede, uma passada sem rede regrava `list_version_compare` de todas
+  as CVEs elegíveis a partir do cache e apaga a das que deixaram de ser elegíveis.
+- No CI o passo tem 60 minutos de rede (`--compare-budget 60`); o que sobra fica
+  para o dia seguinte. A carga inicial roda sem limite pelo `manual-db-snapshot.sh`.
+
+```bash
+python scripts/create-manifest.py version-compare                       # incremental, sem limite
+python scripts/create-manifest.py version-compare --compare-budget 60   # como no CI
+python scripts/create-manifest.py version-compare --full                # refaz tudo, mantém os positivos
+python scripts/create-manifest.py version-compare --compare-repos gnutls/gnutls   # teste
+python scripts/version_compare.py --selftest                            # valida as regras do par
 ```
 
 Para medir a linha de base (só leitura):

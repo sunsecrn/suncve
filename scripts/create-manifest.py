@@ -51,6 +51,7 @@ import version_data as vd  # noqa: E402
 from cvelist_versions import parse_cvelist_version_ranges  # noqa: E402
 import osv_versions  # noqa: E402
 import nvd_versions  # noqa: E402
+import version_compare as vc  # noqa: E402
 
 
 def derive_cve_title(raw_title: str | None, description: str | None) -> str:
@@ -1073,11 +1074,41 @@ class databaseSQLite:
         # 6. Tabela de Cache de URLs verificadas
         self.cursor.execute("""
         CREATE TABLE IF NOT EXISTS url_cache (
-            url TEXT PRIMARY KEY,
+            url TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'exploit',
             has_exploit BOOLEAN,
-            verified_at TEXT
+            result TEXT,
+            detail TEXT,
+            verified_at TEXT,
+            PRIMARY KEY (url, kind)
         )
         """)
+        # Migração (Fase 4): o url_cache passou a guardar mais de um tipo de
+        # verificação por URL (kind): 'exploit' (checagem de exploit das referências)
+        # e os de version-compare ('tags', 'compare', 'compare-cve'). Bancos antigos
+        # têm url como única chave: a tabela é recriada e as linhas viram 'exploit'.
+        url_cache_cols = {
+            row[1] for row in self.cursor.execute("PRAGMA table_info(url_cache)")
+        }
+        if "kind" not in url_cache_cols:
+            self.cursor.execute("ALTER TABLE url_cache RENAME TO url_cache_old")
+            self.cursor.execute("""
+            CREATE TABLE url_cache (
+                url TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'exploit',
+                has_exploit BOOLEAN,
+                result TEXT,
+                detail TEXT,
+                verified_at TEXT,
+                PRIMARY KEY (url, kind)
+            )
+            """)
+            self.cursor.execute(
+                "INSERT INTO url_cache (url, kind, has_exploit, verified_at) "
+                "SELECT url, 'exploit', has_exploit, verified_at FROM url_cache_old"
+            )
+            self.cursor.execute("DROP TABLE url_cache_old")
+            self.conn.commit()
 
         # 7. Cache de manifestos de pacote lidos da branch default de cada repo.
         # Fonte de verdade do NOME canônico do pacote: o 'name' do package.json
@@ -1641,7 +1672,9 @@ class databaseSQLite:
             True se tem exploit, False se não tem, None se não está no cache
         """
         url = self._normalizeUrlForCache(url)
-        self.cursor.execute("SELECT has_exploit FROM url_cache WHERE url = ?", (url,))
+        self.cursor.execute(
+            "SELECT has_exploit FROM url_cache WHERE url = ? AND kind = 'exploit'", (url,)
+        )
         row = self.cursor.fetchone()
         return row[0] if row else None
 
@@ -1656,8 +1689,8 @@ class databaseSQLite:
         url = self._normalizeUrlForCache(url)
         self.cursor.execute(
             """
-        INSERT OR REPLACE INTO url_cache (url, has_exploit, verified_at)
-        VALUES (?, ?, ?)
+        INSERT OR REPLACE INTO url_cache (url, kind, has_exploit, verified_at)
+        VALUES (?, 'exploit', ?, ?)
         """,
             (url, has_exploit, datetime.now(timezone.utc).isoformat()),
         )
@@ -1666,6 +1699,30 @@ class databaseSQLite:
         # esse trabalho. É seguro: complementCVE roda antes de qualquer escrita
         # do CVE corrente, então nunca persiste um CVE pela metade.
         self.conn.commit()
+
+    def getCacheEntries(self, kind: str) -> dict[str, tuple[str | None, str | None, str | None]]:
+        """Todas as linhas de um kind do url_cache: url -> (result, detail, verified_at)."""
+        return {
+            row[0]: (row[1], row[2], row[3])
+            for row in self.cursor.execute(
+                "SELECT url, result, detail, verified_at FROM url_cache WHERE kind = ?",
+                (kind,),
+            )
+        }
+
+    def setCacheEntry(
+        self, url: str, kind: str, result: str, detail: str | None = None,
+        verified_at: str | None = None,
+    ) -> None:
+        """Grava (ou troca) uma linha de um kind que não é 'exploit'. Sem commit."""
+        if kind == "exploit":
+            raise ValueError("use setUrlCache para kind='exploit'")
+        self.cursor.execute(
+            "INSERT OR REPLACE INTO url_cache (url, kind, result, detail, verified_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (url, kind, result, detail,
+             verified_at or datetime.now(timezone.utc).isoformat()),
+        )
 
     def getNpmRepoFromCache(self, name: str) -> tuple[bool, str | None]:
         """
@@ -2224,6 +2281,7 @@ class databaseSQLite:
         compares: list[dict] | None = None,
         replace_sources: Iterable[str] | None = None,
         replace_source_prefix: str | None = None,
+        replace_compares: bool = False,
     ) -> bool:
         """
         Único ponto de escrita de list_version_ranges / list_version_compare e dos
@@ -2234,6 +2292,8 @@ class databaseSQLite:
         removidos antes (ex.: o CVE List republicou o CVE com faixas corrigidas);
         os de outras fontes ficam. `replace_source_prefix` faz o mesmo para todas as
         fontes que começam com o prefixo (ex.: "osv-", lista aberta da Fase 2).
+        Com `replace_compares`, `compares` passa a ser a lista inteira de
+        comparações do CVE (a Fase 4 é a única fonte; [] ou None apaga).
         Itens novos inválidos levantam ValueError:
         construa-os com vd.make_range / vd.make_compare. Retorna False se o CVE
         não existir.
@@ -2258,7 +2318,9 @@ class databaseSQLite:
             ]
         merged_ranges = vd.merge_ranges(kept_ranges, ranges)
         stored_compares = self._validVersionItems(current_compares, vd.coerce_compare)
-        merged_compares = vd.merge_compares(stored_compares, compares)
+        merged_compares = vd.merge_compares(
+            [] if replace_compares else stored_compares, compares
+        )
         if (
             merged_ranges == stored_ranges
             and len(stored_ranges) == len(current_ranges)
@@ -6381,6 +6443,500 @@ class NvdVersions:
         print(f"[INFO] nvd-versions: modo {mode}, {elapsed:.0f}s")
 
 
+class VersionCompares:
+    """
+    Fase 4: acha as tags do repositório GitHub da CVE (git ls-remote), monta o par
+    "anterior...corrigida" (regras em scripts/version_compare.py), valida num clone
+    só de commits (--filter=tree:0, só as tags necessárias, apagado no fim) e grava em
+    list_version_compare só os pares com evidência (confidence: commit, osv-tag,
+    mencao, estrutural).
+
+    Estado no url_cache (kind):
+      - tags:        https://github.com/o/r              → ok / sem-tags / inacessivel / erro
+      - compare-cve: https://github.com/o/r#CVE-X        → ok / tag-nao-encontrada /
+                     sem-correcao / sem-base / inacessivel / erro; detail = impressão
+                     digital da entrada + pares montados + notas
+      - compare:     https://github.com/o/r/compare/a...b#CVE-X → evidência (positivo,
+                     permanente) ou sem-prova / nao-ancestral
+    Uma CVE×repo só é refeita quando é nova, quando a entrada (faixas, commits,
+    relações, regra) muda ou quando um negativo vence (RETRY_DAYS). Por isso o
+    ls-remote só roda nos repos com CVE pendente.
+
+    Depois da rede, uma passada sem rede regrava list_version_compare de todas as CVEs
+    elegíveis a partir do cache e apaga a das que deixaram de ser elegíveis.
+    """
+
+    PROJECT_ROOT = Path(__file__).parent.parent.absolute()
+    DATA_DIR = PROJECT_ROOT / "data"
+    LS_TIMEOUT = 300  # torvalds/linux leva ~90 s
+    FETCH_TIMEOUT = 600
+    FETCH_ATTEMPTS = 3
+    FETCH_BACKOFF = (5, 20)
+    ATTEMPTS = 2
+    COMMIT_EVERY = 50  # repos
+    RETRY_DAYS = {
+        "tag-nao-encontrada": 14,
+        "sem-correcao": 14,
+        "sem-base": 14,
+        "sem-prova": 30,
+        "nao-ancestral": 30,
+        "inacessivel": 30,
+        "erro": 2,
+    }
+    REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+    ID_MENTION_RE = re.compile(r"CVE-\d{4}-\d{4,}|GHSA(?:-[23456789cfghjmpqrvwx]{4}){3}",
+                               re.IGNORECASE)
+    GIT_ENV = {
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ASKPASS": "/bin/true",
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "LC_ALL": "C",
+    }
+
+    # ------------------------------------------------------------------ entrada
+
+    def _loadWork(self, db: "databaseSQLite", only_repos: set[str] | None) -> dict:
+        rows = db.cursor.execute("""
+            SELECT c.cve_id, cr.repository_fullpath,
+                   GROUP_CONCAT(DISTINCT cr.relation_type),
+                   c.list_version_ranges, c.list_commit, c.list_references
+            FROM cves c
+            JOIN cve_repositories cr ON cr.cve_id = c.cve_id
+            JOIN repositories r ON r.fullpath = cr.repository_fullpath
+            WHERE c.exists_version_ranges = 1
+              AND cr.relation_type != 'poc'
+              AND COALESCE(r.ecosystem, 'github') != 'wordpress'
+              AND r.fullpath NOT LIKE 'wordpress.org/%'
+              AND COALESCE(r.is_exists, 1) != 0
+            GROUP BY c.cve_id, cr.repository_fullpath
+        """).fetchall()
+        work = {}
+        for cve_id, repo, rels, ranges_json, commits_json, refs_json in rows:
+            if not self.REPO_RE.match(repo or "") or (only_repos and repo not in only_repos):
+                continue
+            try:
+                ranges = json.loads(ranges_json or "[]")
+                commits = json.loads(commits_json or "[]")
+                refs = json.loads(refs_json or "[]")
+            except ValueError:
+                continue
+            relations = sorted(set((rels or "").split(",")) - {""})
+            ref_urls = [r.get("url") if isinstance(r, dict) else r for r in refs or ()]
+            adv_own, aliases = vc.advisory_info(ref_urls, repo)
+            if adv_own:
+                relations.append("advisory")  # o repo publicou o advisory da CVE
+            fix = vc.commit_hashes_for_repo(commits, repo) | vc.git_hashes(ranges)
+            work[(cve_id, repo)] = {
+                "cve": cve_id,
+                "repo": repo,
+                "ranges": ranges,
+                "fix": fix,
+                "osv": vc.git_hashes(ranges, osv_only=True),
+                "own": bool(set(relations) & vc.OWN_RELATIONS),
+                "aliases": aliases,
+                "fp": vc.fingerprint(ranges, fix, relations + sorted(aliases)),
+            }
+        return work
+
+    def _expired(self, result: str | None, verified_at: str | None, now: datetime) -> bool:
+        days = self.RETRY_DAYS.get(result or "", 0)
+        if not verified_at:
+            return True
+        try:
+            then = datetime.fromisoformat(verified_at.replace("Z", "+00:00"))
+        except ValueError:
+            return True
+        return (now - then).total_seconds() >= days * 86400
+
+    def _pending(self, w: dict, cve_rows: dict, cmp_rows: dict, full: bool, now: datetime) -> bool:
+        if full:
+            return True
+        row = cve_rows.get(f"https://github.com/{w['repo']}#{w['cve']}")
+        if row is None:
+            return True
+        result, detail, verified_at = row
+        try:
+            info = json.loads(detail or "{}")
+        except ValueError:
+            return True
+        if info.get("fp") != w["fp"]:
+            return True
+        if result != "ok":
+            return self._expired(result, verified_at, now)
+        for p in info.get("pairs", []):
+            if not self._resolved(cmp_rows.get(f"{p['url']}#{w['cve']}"), False):
+                return True
+        return False
+
+    # ------------------------------------------------------------------ git
+
+    def _git(self, args: list[str], timeout: int, cwd: str | None = None,
+             stdin: str | None = None) -> tuple[int, str, str]:
+        import signal
+
+        env = {**os.environ, **self.GIT_ENV}
+        proc = subprocess.Popen(
+            ["git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", *args],
+            cwd=cwd, env=env, text=True, errors="replace",
+            stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+        )
+        try:
+            out, err = proc.communicate(stdin, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.communicate()
+            return -1, "", f"timeout de {timeout}s"
+        return proc.returncode, out, err
+
+    @staticmethod
+    def _gone(err: str) -> bool:
+        e = err.lower()
+        return any(s in e for s in (
+            "not found", "could not read username", "authentication failed",
+            "terminal prompts disabled", "access denied", "dmca",
+        ))
+
+    def _processRepo(self, repo: str, works: list[dict], cmp_rows: dict, full: bool,
+                     tmp_root: Path) -> dict:
+        t0 = time.time()
+        out = self._processRepoInner(repo, works, cmp_rows, full, tmp_root)
+        out["seconds"] = time.time() - t0
+        return out
+
+    def _processRepoInner(self, repo: str, works: list[dict], cmp_rows: dict, full: bool,
+                          tmp_root: Path) -> dict:
+        url = f"https://github.com/{repo}.git"
+        out = {"repo": repo, "tags": None, "n_tags": 0, "cves": {}, "compares": [],
+               "fetched": False, "fetch_s": 0.0, "fetch_kb": 0, "notes": [], "error": ""}
+        rc, stdout, err = -1, "", ""
+        for attempt in range(self.ATTEMPTS):
+            rc, stdout, err = self._git(["ls-remote", "--tags", url], self.LS_TIMEOUT)
+            if rc == 0 or self._gone(err):
+                break
+            time.sleep(2 * (attempt + 1))
+        if rc != 0:
+            status = "inacessivel" if self._gone(err) else "erro"
+            out["tags"], out["error"] = status, (err.strip().splitlines() or [""])[-1][:200]
+            for w in works:
+                out["cves"][w["cve"]] = (status, {"fp": w["fp"], "pairs": [], "notes": []})
+            return out
+        index = vc.TagIndex.from_ls_remote(stdout)
+        out["n_tags"] = len(index.tags)
+        out["tags"] = "ok" if index.tags else "sem-tags"
+
+        todo = []  # (w, pair, url)
+        fallback = []  # sem par pelas versões, mas com commit de correção: tag-contains
+        for w in works:
+            res = vc.build_pairs(w["ranges"], index)
+            pairs = self._registerPairs(repo, w, res, cmp_rows, full, todo, out)
+            if not pairs and w["fix"] and index.tags:
+                fallback.append((w, res.reason))
+        if not todo and not fallback:
+            return out
+
+        work_dir = Path(tempfile.mkdtemp(prefix="repo-", dir=tmp_root))
+        try:
+            gd = str(work_dir / "r.git")
+            self._git(["init", "-q", "--bare", gd], 30)
+            if fallback:
+                # tag-contains precisa do grafo de todas as tags.
+                spec = "+refs/tags/*:refs/tags/*\n"
+            else:
+                refs = sorted({n for _w, p, _u in todo for n in (p.base.name, p.head.name)})
+                spec = "".join(f"+refs/tags/{n}:refs/tags/{n}\n" for n in refs)
+            t1 = time.time()
+            rc, err = -1, ""
+            for attempt in range(self.FETCH_ATTEMPTS):
+                rc, _o, err = self._git(
+                    ["fetch", "--quiet", "--filter=tree:0", "--no-tags",
+                     "--no-write-fetch-head", "--stdin", url],
+                    self.FETCH_TIMEOUT, cwd=gd, stdin=spec,
+                )
+                if rc == 0 or err.startswith("timeout"):
+                    break
+                # Erros de protocolo intermitentes ("expected flush after ref
+                # listing") somem com uma pausa maior.
+                if attempt + 1 < self.FETCH_ATTEMPTS:
+                    time.sleep(self.FETCH_BACKOFF[attempt])
+            out["fetch_s"] = time.time() - t1
+            out["fetch_kb"] = sum(
+                f.stat().st_size for f in work_dir.rglob("*") if f.is_file()
+            ) // 1024
+            if rc != 0:
+                out["error"] = (err.strip().splitlines() or [""])[-1][:200]
+                touched = {id(w): w for w, _p, _u in todo}
+                touched.update({id(w): w for w, _r in fallback})
+                for w in touched.values():
+                    _r, info = out["cves"][w["cve"]]
+                    out["cves"][w["cve"]] = ("erro", info)
+                return out
+            out["fetched"] = True
+
+            if fallback:
+                self._git(["commit-graph", "write", "--reachable"], self.FETCH_TIMEOUT, cwd=gd)
+                for w, _reason in fallback:
+                    containing = {}
+                    for h in sorted(w["fix"]):
+                        rc, refs_out, _e = self._git(
+                            ["for-each-ref", "--contains", h, "--format=%(refname:strip=2)",
+                             "refs/tags"], 300, cwd=gd,
+                        )
+                        if rc == 0:  # rc != 0: commit não existe neste repo
+                            containing[h] = refs_out.split()
+                    if not containing:
+                        continue
+                    res = vc.pairs_from_contains(index, containing)
+                    self._registerPairs(repo, w, res, cmp_rows, full, todo, out)
+
+            memo: dict[tuple, tuple] = {}
+            for w, p, purl in todo:
+                key = (p.base.name, p.head.name)
+                if key not in memo:
+                    b, h = f"refs/tags/{p.base.name}", f"refs/tags/{p.head.name}"
+                    anc = self._git(["merge-base", "--is-ancestor", b, h], 120, cwd=gd)[0] == 0
+                    # base..head = os commits da comparação de três pontos do GitHub,
+                    # mesmo quando a base não é ancestral (tags em branches de release).
+                    rc, log, _e = self._git(
+                        ["log", "--format=%H%x1f%B%x1e", f"{b}..{h}"], 300, cwd=gd
+                    )
+                    commits = set()
+                    for rec in log.split("\x1e"):
+                        sha, _s, _body = rec.strip().partition("\x1f")
+                        if sha:
+                            commits.add(sha.lower())
+                    # Guarda só os IDs citados (CVE/GHSA), não as mensagens: o kernel
+                    # tem intervalos com milhares de commits.
+                    msgs = " ".join(sorted({m.upper() for m in self.ID_MENTION_RE.findall(log)}))
+                    memo[key] = (anc, commits, msgs)
+                anc, commits, msgs = memo[key]
+                ev = vc.classify(w["cve"], p, anc, commits, msgs, w["fix"], w["osv"], w["own"],
+                                 aliases=w["aliases"])
+                out["compares"].append(
+                    (f"{purl}#{w['cve']}", ev,
+                     json.dumps({"method": p.method, "commits": len(commits), "anc": anc,
+                                 "rv": vc.RULES_VERSION}))
+                )
+            return out
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    def _resolved(self, crow, full: bool) -> bool:
+        """Par já validado (positivo vale sempre) ou negativo ainda no prazo e da
+        regra atual (RULES_VERSION)."""
+        if crow is None:
+            return False
+        if crow[0] in vd.CONFIDENCES:
+            return True
+        if full or self._expired(crow[0], crow[2], datetime.now(timezone.utc)):
+            return False
+        try:
+            return json.loads(crow[1] or "{}").get("rv") == vc.RULES_VERSION
+        except ValueError:
+            return False
+
+    def _registerPairs(self, repo: str, w: dict, res, cmp_rows: dict, full: bool,
+                       todo: list, out: dict) -> list:
+        pairs = []
+        for p in res.pairs:
+            purl = p.url(repo)
+            try:
+                vd.make_compare(purl, p.method, "commit")
+            except ValueError:
+                res.notes.append(f"url invalida: {purl}")
+                continue
+            pairs.append({"url": purl, "method": p.method})
+            if not self._resolved(cmp_rows.get(f"{purl}#{w['cve']}"), full):
+                todo.append((w, p, purl))
+        result = "ok" if pairs else (res.reason or "tag-nao-encontrada")
+        out["cves"][w["cve"]] = (result, {"fp": w["fp"], "pairs": pairs, "notes": res.notes[:10]})
+        out["notes"].extend(f"{w['cve']} {repo}: {n}" for n in res.notes)
+        return pairs
+
+    # ------------------------------------------------------------------ escrita
+
+    def _writeResult(self, db: "databaseSQLite", r: dict, now_iso: str) -> None:
+        repo = r["repo"]
+        db.setCacheEntry(f"https://github.com/{repo}", "tags", r["tags"],
+                         json.dumps({"n": r["n_tags"]}), now_iso)
+        for cve, (result, info) in r["cves"].items():
+            db.setCacheEntry(f"https://github.com/{repo}#{cve}", "compare-cve", result,
+                             json.dumps(info, sort_keys=True), now_iso)
+        for key, ev, detail in r["compares"]:
+            db.setCacheEntry(key, "compare", ev, detail, now_iso)
+
+    def _writeCompares(self, db: "databaseSQLite", work: dict, partial: bool) -> dict:
+        """Regrava list_version_compare a partir do cache (sem rede)."""
+        from collections import Counter
+
+        cve_rows = db.getCacheEntries("compare-cve")
+        cmp_rows = db.getCacheEntries("compare")
+        by_cve: dict[str, list] = {}
+        for w in work.values():
+            items = by_cve.setdefault(w["cve"], [])
+            row = cve_rows.get(f"https://github.com/{w['repo']}#{w['cve']}")
+            if row is None or row[0] not in ("ok", "erro"):
+                continue
+            try:
+                info = json.loads(row[1] or "{}")
+            except ValueError:
+                continue
+            if info.get("fp") != w["fp"]:
+                continue
+            for p in info.get("pairs", []):
+                crow = cmp_rows.get(f"{p['url']}#{w['cve']}")
+                if crow and crow[0] in vd.CONFIDENCES:
+                    items.append(vd.make_compare(p["url"], p["method"], crow[0]))
+        stats: Counter = Counter()
+        for cve, items in by_cve.items():
+            merged = vd.merge_compares(items)
+            for it in merged:
+                stats[it["confidence"]] += 1
+            db.setVersionData(cve, compares=merged, replace_compares=True)
+        if not partial:
+            stale = [
+                row[0] for row in db.cursor.execute(
+                    "SELECT cve_id FROM cves WHERE list_version_compare IS NOT NULL "
+                    "OR exists_version_compare = 1"
+                )
+                if row[0] not in by_cve
+            ]
+            for cve in stale:
+                db.setVersionData(cve, compares=[], replace_compares=True)
+            stats["cves sem elegibilidade (comparação apagada)"] = len(stale)
+        return stats
+
+    # ------------------------------------------------------------------ run
+
+    def run(self, db: "databaseSQLite", full: bool = False, budget_min: float = 0,
+            workers: int = 8, only_repos: set[str] | None = None) -> None:
+        from collections import Counter
+        from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+
+        db.createTable()
+        t0 = time.time()
+        now = datetime.now(timezone.utc)
+        now_iso = now.isoformat()
+        before = db.cursor.execute(
+            "SELECT COUNT(*) FROM cves WHERE exists_version_compare = 1").fetchone()[0]
+        work = self._loadWork(db, only_repos)
+        cve_rows = db.getCacheEntries("compare-cve")
+        cmp_rows = db.getCacheEntries("compare")
+        by_repo: dict[str, list] = {}
+        for w in work.values():
+            if self._pending(w, cve_rows, cmp_rows, full, now):
+                by_repo.setdefault(w["repo"], []).append(w)
+        repos = sorted(by_repo, key=lambda r: (-len(by_repo[r]), r))
+        n_pending = sum(len(v) for v in by_repo.values())
+        print(f"[INFO] version-compare: {len(work)} CVE×repo elegíveis "
+              f"({len({w['cve'] for w in work.values()})} CVEs, "
+              f"{len({w['repo'] for w in work.values()})} repos); pendentes: {n_pending} "
+              f"em {len(repos)} repos" + (" [--full]" if full else ""))
+
+        # O orçamento conta só a parte de rede (a carga das entradas leva ~10 s).
+        deadline = time.time() + budget_min * 60 if budget_min and budget_min > 0 else None
+        results: Counter = Counter()
+        evid: Counter = Counter()
+        notes: Counter = Counter()
+        examples: list[str] = []
+        done = skipped = fetched = 0
+        fetch_s = 0.0
+        max_kb = 0
+        slow: list[tuple] = []
+        self.DATA_DIR.mkdir(parents=True, exist_ok=True)
+        tmp_root = Path(tempfile.mkdtemp(prefix="version-compare-", dir=self.DATA_DIR))
+        try:
+            with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+                it = iter(repos)
+                inflight = set()
+                stop = False
+                while True:
+                    while not stop and len(inflight) < max(1, workers) * 2:
+                        if deadline and time.time() > deadline:
+                            stop = True
+                            break
+                        repo = next(it, None)
+                        if repo is None:
+                            stop = True
+                            break
+                        inflight.add(pool.submit(
+                            self._processRepo, repo, by_repo[repo], cmp_rows, full, tmp_root))
+                    if not inflight:
+                        break
+                    finished, inflight = wait(inflight, return_when=FIRST_COMPLETED)
+                    for fut in finished:
+                        r = fut.result()
+                        self._writeResult(db, r, now_iso)
+                        done += 1
+                        for _cve, (result, _i) in r["cves"].items():
+                            results[result] += 1
+                        for _k, ev, _d in r["compares"]:
+                            evid[ev] += 1
+                        for n in r["notes"]:
+                            kind = n.split(": ", 1)[1].split(" ")[0:3]
+                            notes[" ".join(kind)] += 1
+                            if len(examples) < 15 and ("divergem" in n or "base" in n):
+                                examples.append(n)
+                        if r["fetched"]:
+                            fetched += 1
+                            fetch_s += r["fetch_s"]
+                            max_kb = max(max_kb, r["fetch_kb"])
+                        slow.append((r.get("seconds", 0), r["repo"], r["fetch_kb"], r["error"]))
+                        if done % self.COMMIT_EVERY == 0:
+                            db.conn.commit()
+                            el = time.time() - t0
+                            print(f"[INFO] version-compare: {done}/{len(repos)} repos "
+                                  f"({el / 60:.1f} min, {fetched} clonados)", flush=True)
+                skipped = sum(1 for _ in it)
+        finally:
+            shutil.rmtree(tmp_root, ignore_errors=True)
+        db.conn.commit()
+
+        written = self._writeCompares(db, work, partial=bool(only_repos))
+        db.conn.commit()
+        after = db.cursor.execute(
+            "SELECT COUNT(*) FROM cves WHERE exists_version_compare = 1").fetchone()[0]
+        total = db.cursor.execute("SELECT COUNT(*) FROM cves").fetchone()[0] or 1
+
+        print("[INFO] version-compare: relatório")
+        print(f"  repos processados: {done} (clonados {fetched}, {fetch_s / 60:.1f} min de fetch, "
+              f"maior {max_kb / 1024:.1f} MB); deixados para a próxima (orçamento): {skipped}")
+        print("  CVE×repo por resultado: " + ", ".join(f"{k}={v}" for k, v in results.most_common()))
+        print("  pares validados nesta execução: " + (", ".join(
+            f"{k}={v}" for k, v in evid.most_common()) or "nenhum"))
+        print("  itens gravados por evidência: " + ", ".join(
+            f"{k}={v}" for k, v in sorted(written.items())))
+        print(f"  CVEs com comparação: {before} -> {after} ({100 * after / total:.1f}% do total)")
+        if notes:
+            print("  notas (top 10): " + "; ".join(f"{k}={v}" for k, v in notes.most_common(10)))
+        for e in examples:
+            print(f"    {e}")
+        for s, repo, kb, err in sorted(slow, reverse=True)[:5]:
+            print(f"  lento: {repo} {s:.0f}s {kb / 1024:.1f} MB {err}")
+        print(f"[INFO] version-compare: {time.time() - t0:.0f}s")
+
+
+def run_version_compare(args) -> None:
+    print("[INFO] Building validated version compare links (git tags)...")
+    db_path = Path(args.source_db) if args.source_db else CVElistV5.DATA_DIR / "source.sqlite"
+    only = {r.strip() for r in (args.compare_repos or "").split(",") if r.strip()}
+    db = databaseSQLite(db_path)
+    try:
+        VersionCompares().run(
+            db,
+            full=args.full,
+            budget_min=args.compare_budget,
+            workers=args.compare_workers,
+            only_repos=only or None,
+        )
+    finally:
+        db.conn.close()
+
+
 class VersionBaseline:
     """
     Linha de base (só leitura) dos dados de versão — Fase 0.
@@ -6614,6 +7170,7 @@ def main() -> None:
             "cvelist-versions",
             "osv-versions",
             "nvd-versions",
+            "version-compare",
             "manifest",
             "all",
         ],
@@ -6636,8 +7193,9 @@ def main() -> None:
             "'cvelist-versions' (one-off backfill of list_version_ranges from the all_CVEs zip; see --if-missing), "
             "'osv-versions' (OSV: version ranges, GitHub repos of GIT ranges, WordPress plugins/themes), "
             "'nvd-versions' (NVD CPE version ranges as a fallback; daily from CVE-modified, see --full), "
+            "'version-compare' (git tags -> validated previous...fixed compare links in list_version_compare; see --compare-budget), "
             "'manifest' (generate public/db/manifest.json), "
-            "'all' (cves+repos+advisories+pocs+nuclei+epss+osv-versions+nvd-versions+wordpress+scan-manifests+osv-npm+npm+packagist+manifest)"
+            "'all' (cves+repos+advisories+pocs+nuclei+epss+osv-versions+nvd-versions+wordpress+scan-manifests+osv-npm+npm+packagist+version-compare+manifest)"
         ),
     )
     parser.add_argument(
@@ -6652,7 +7210,7 @@ def main() -> None:
     parser.add_argument(
         "--source-db",
         default=None,
-        help="version-baseline / cvelist-versions / osv-versions / nvd-versions: SQLite to use (default: data/source.sqlite)",
+        help="version-baseline / cvelist-versions / osv-versions / nvd-versions / version-compare: SQLite to use (default: data/source.sqlite)",
     )
     parser.add_argument(
         "--if-missing",
@@ -6668,6 +7226,23 @@ def main() -> None:
         "--nvd-dir",
         default=None,
         help="nvd-versions: directory with local CVE-YYYY.json.xz / CVE-modified.json.xz (and optional .meta) files",
+    )
+    parser.add_argument(
+        "--compare-budget",
+        type=float,
+        default=0,
+        help="version-compare: minutes of network work per run; no new repo starts after it, the rest waits for the next run (0 = no limit)",
+    )
+    parser.add_argument(
+        "--compare-workers",
+        type=int,
+        default=8,
+        help="version-compare: parallel repositories (ls-remote + commits-only fetch), default 8",
+    )
+    parser.add_argument(
+        "--compare-repos",
+        default="",
+        help="version-compare: comma-separated owner/repo list to process only those (testing; skips the cleanup of non-eligible CVEs)",
     )
     parser.add_argument(
         "--cvelist-zip",
@@ -6766,7 +7341,7 @@ def main() -> None:
     parser.add_argument(
         "--full",
         action="store_true",
-        help="Force a full re-scan for the advisories command (backfill: create advisory-only CVEs missing from the DB instead of incremental) and a full load (all yearly files) for nvd-versions",
+        help="Force a full re-scan for the advisories command (backfill: create advisory-only CVEs missing from the DB instead of incremental), a full load (all yearly files) for nvd-versions and, for version-compare, redoing every CVE×repo and negative (validated pairs are kept)",
     )
 
     args = parser.parse_args()
@@ -6908,6 +7483,9 @@ def main() -> None:
         finally:
             db.conn.close()
 
+    if args.command == "version-compare":
+        run_version_compare(args)
+
     if args.command in ["wordpress", "all"]:
         print(
             "[INFO] Enriching WordPress plugins with install/download metrics (rix4uni/wordpress-plugins)..."
@@ -6974,6 +7552,9 @@ def main() -> None:
             cvelist_sample=args.cvelist_sample,
             output=Path(args.baseline_output) if args.baseline_output else None,
         )
+
+    if args.command == "all":
+        run_version_compare(args)
 
     if args.command in ["manifest", "all"]:
         db_dir = Path(args.db_dir)
