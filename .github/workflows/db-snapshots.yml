@@ -192,6 +192,15 @@ jobs:
         run: |
           python scripts/create-manifest.py update-fixes
 
+      # Fase 4: tags do repositório (git ls-remote) → par anterior...corrigida, validado
+      # num clone só de commits; grava só pares com evidência em list_version_compare.
+      # Incremental pelo url_cache (CVE nova/alterada ou negativo vencido). A carga
+      # inicial é feita localmente (manual-db-snapshot.sh, sem limite); aqui o passo
+      # tem 60 min de rede e o que sobrar fica para o dia seguinte.
+      - name: Version compare (tags)
+        run: |
+          python scripts/create-manifest.py version-compare --compare-budget 60
+
       - name: Build DB Artifacts
         run: |
           bash scripts/build-db-artifacts.sh

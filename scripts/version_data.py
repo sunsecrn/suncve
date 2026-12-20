@@ -13,7 +13,7 @@ Item de list_version_ranges (exatamente estes cinco campos):
 
 Item de list_version_compare (exatamente estes três campos):
     {"url": "https://github.com/gnutls/gnutls/compare/3.8.2...3.8.3",
-     "method": "osv-git-tag", "confidence": "alta"}
+     "method": "versao-declarada", "confidence": "commit"}
 
 Semântica: `introduced = null` significa "desde a primeira versão ou
 desconhecido" (o "0" do OSV, que quer dizer "desde o início", também vira null).
@@ -27,8 +27,14 @@ import re
 from typing import Any, Iterable
 
 RANGE_TYPES = ("SEMVER", "ECOSYSTEM", "GIT", "custom")
+# Como a Fase 4 achou a versão corrigida (head do par): pelo hash GIT do OSV, pelo
+# `fixed` declarado, pela primeira tag depois do `last_affected` ou pela menor tag
+# que contém o commit de correção.
 COMPARE_METHODS = ("osv-git-tag", "versao-declarada", "proxima-tag", "tag-contains")
-CONFIDENCES = ("validada", "alta", "media", "baixa")
+# Evidência que validou o par, da mais forte para a mais fraca (merge_compares usa
+# esta ordem): commit de correção no intervalo, hash OSV = commit da tag, menção à
+# CVE numa mensagem de commit do intervalo, só estrutura (tags vizinhas, ancestral).
+CONFIDENCES = ("commit", "osv-tag", "mencao", "estrutural")
 
 # Fontes conhecidas. A lista é aberta: valores novos são aceitos desde que
 # estejam em kebab-case (SOURCE_RE).
@@ -149,7 +155,7 @@ def merge_ranges(*groups: Iterable[dict] | None) -> list[dict]:
 def merge_compares(*groups: Iterable[dict] | None) -> list[dict]:
     """
     Une listas de comparações, deduplicando por URL. Em conflito de URL vence o
-    item de maior confiança (validada > alta > media > baixa).
+    item de evidência mais forte (commit > osv-tag > mencao > estrutural).
     """
     rank = {c: i for i, c in enumerate(CONFIDENCES)}
     best: dict[str, dict] = {}
@@ -254,15 +260,16 @@ def _selftest() -> None:
 
     # make_compare
     c = make_compare(
-        "https://github.com/gnutls/gnutls/compare/3.8.2...3.8.3", "osv-git-tag", "alta"
+        "https://github.com/gnutls/gnutls/compare/3.8.2...3.8.3", "osv-git-tag", "osv-tag"
     )
     assert set(c) == set(COMPARE_FIELDS)
     for bad in (
-        ("https://gitlab.com/a/b/-/compare/1...2", "osv-git-tag", "alta"),
-        ("https://github.com/a/b/compare/1..2", "osv-git-tag", "alta"),
-        ("https://github.com/a/b/commit/abc", "osv-git-tag", "alta"),
-        ("https://github.com/a/b/compare/1...2", "outro", "alta"),
-        ("https://github.com/a/b/compare/1...2", "proxima-tag", "certa"),
+        ("https://gitlab.com/a/b/-/compare/1...2", "osv-git-tag", "commit"),
+        ("https://github.com/a/b/compare/1..2", "osv-git-tag", "commit"),
+        ("https://github.com/a/b/commit/abc", "osv-git-tag", "commit"),
+        ("https://github.com/a/b/compare/1...2", "outro", "commit"),
+        ("https://github.com/a/b/compare/1...2", "tag_contains", "commit"),
+        ("https://github.com/a/b/compare/1...2", "proxima-tag", "alta"),
     ):
         try:
             make_compare(*bad)
@@ -277,9 +284,13 @@ def _selftest() -> None:
         [r, r2], key=lambda i: _sort_key(i, RANGE_FIELDS)
     )
     assert len(merge_ranges([r], [r])) == 1
-    low = {**c, "confidence": "baixa"}
+    low = {**c, "confidence": "estrutural"}
     merged = merge_compares([low], [c])
-    assert merged == [c], merged  # maior confiança vence
+    assert merged == [c], merged  # evidência mais forte vence
+    strong = {**c, "confidence": "commit"}
+    assert merge_compares([c], [strong]) == [strong]
+    assert make_compare("https://github.com/a/b/compare/pkg/v1.2.2...pkg/v1.2.3",
+                        "proxima-tag", "mencao")
     assert merge_ranges(None, []) == [] and merge_compares(None) == []
 
     # exists_*

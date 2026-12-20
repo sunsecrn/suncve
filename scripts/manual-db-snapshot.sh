@@ -241,6 +241,8 @@ run_step osv-npm           "$PY" "${CM[@]}" osv-npm
 run_step npm               "$PY" "${CM[@]}" npm
 run_step packagist         "$PY" "${CM[@]}" packagist
 run_step update-fixes      "$PY" "${CM[@]}" update-fixes
+# Sem --compare-budget: a carga inicial da Fase 4 roda aqui inteira (no CI são 60 min).
+run_step version-compare   "$PY" "${CM[@]}" version-compare
 # Artefatos são sempre regerados: refletem o source.sqlite atual.
 log "[build] gerando manifest + sqlite.gz..."
 PYTHON_BIN="$PY" bash scripts/build-db-artifacts.sh
