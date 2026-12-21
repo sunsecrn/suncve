@@ -100,6 +100,8 @@ const searchParamsConfig = {
   exploit: parseAsNullableBoolean,
   repo: parseAsNullableBoolean,
   commit: parseAsNullableBoolean,
+  versions: parseAsNullableBoolean,
+  compare: parseAsNullableBoolean,
   nuclei: parseAsNullableBoolean,
   kev: parseAsNullableBoolean,
   missing: parseAsNullableBoolean,
@@ -158,6 +160,8 @@ export function useSearchParams() {
       hasExploit: params.exploit,
       hasRepository: params.repo,
       hasCommitFix: params.commit,
+      hasVersionRanges: params.versions,
+      hasVersionCompare: params.compare,
       hasNuclei: params.nuclei,
       hasKev: params.kev,
       hasMissingTemplate: params.missing,
@@ -202,6 +206,8 @@ export function useSearchParams() {
         exploit: newFilters.hasExploit,
         repo: newFilters.hasRepository,
         commit: newFilters.hasCommitFix,
+        versions: newFilters.hasVersionRanges,
+        compare: newFilters.hasVersionCompare,
         nuclei: newFilters.hasNuclei,
         kev: newFilters.hasKev,
         missing: newFilters.hasMissingTemplate,
@@ -257,6 +263,8 @@ export function useSearchParams() {
       exploit: null,
       repo: null,
       commit: null,
+      versions: null,
+      compare: null,
       nuclei: null,
       kev: null,
       missing: null,
@@ -290,6 +298,8 @@ export function useSearchParams() {
       filters.hasExploit !== null ||
       filters.hasRepository !== null ||
       filters.hasCommitFix !== null ||
+      filters.hasVersionRanges !== null ||
+      filters.hasVersionCompare !== null ||
       filters.hasNuclei !== null ||
       filters.hasKev !== null ||
       filters.hasMissingTemplate !== null ||

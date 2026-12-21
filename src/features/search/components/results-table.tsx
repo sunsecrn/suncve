@@ -7,6 +7,7 @@ import {
   IconSelector,
   IconSkull,
   IconGitCommit,
+  IconGitCompare,
   IconBrandGithub,
   IconStar,
   IconTargetArrow,
@@ -246,6 +247,15 @@ export function ResultsTable({
                             className='bg-green-500/20 px-1.5 text-green-700 dark:text-green-400'
                           >
                             <IconGitCommit className='h-3 w-3' />
+                          </Badge>
+                        )}
+                        {cve.exists_version_compare && (
+                          <Badge
+                            variant='secondary'
+                            className='bg-violet-500/20 px-1.5 text-violet-700 dark:text-violet-400'
+                            title={t('versionCompareBadge')}
+                          >
+                            <IconGitCompare className='h-3 w-3' />
                           </Badge>
                         )}
                         {cve.exists_nuclei && (

@@ -355,6 +355,8 @@ export function useRepositorySearch() {
         date_updated: string | null;
         exists_exploit: number;
         exists_commit: number;
+        exists_version_ranges: number;
+        exists_version_compare: number;
         exists_nuclei: number;
         in_kev: number;
         kev_date_added: string | null;
@@ -374,6 +376,8 @@ export function useRepositorySearch() {
           c.date_updated,
           c.exists_exploit,
           c.exists_commit,
+          c.exists_version_ranges,
+          c.exists_version_compare,
           c.exists_nuclei,
           c.in_kev,
           c.kev_date_added,
@@ -401,6 +405,8 @@ export function useRepositorySearch() {
         date_updated: cve.date_updated,
         exists_exploit: Boolean(cve.exists_exploit),
         exists_commit: Boolean(cve.exists_commit),
+        exists_version_ranges: Boolean(cve.exists_version_ranges),
+        exists_version_compare: Boolean(cve.exists_version_compare),
         exists_nuclei: Boolean(cve.exists_nuclei),
         in_kev: Boolean(cve.in_kev),
         kev_date_added: cve.kev_date_added,

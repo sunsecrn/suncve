@@ -44,7 +44,7 @@ As CVEs são construídas e enriquecidas cruzando múltiplas fontes públicas:
 
 ## Filtros disponíveis
 
-**Busca de CVEs:** texto (CVE, fornecedor, produto, descrição), faixa de CVSS, severidade, CWE (e categoria de vulnerabilidade), período de publicação, ecossistema (GitHub/WordPress/npm/Packagist), stars e tamanho do repositório, faixa de downloads, linguagem, e flags: tem exploit, tem repositório, tem commit de correção, tem template Nuclei, está no KEV (CISA) e template pendente (comunidade). Também há filtro por faixa de EPSS (probabilidade de exploração) e ordenação por EPSS.
+**Busca de CVEs:** texto (CVE, fornecedor, produto, descrição), faixa de CVSS, severidade, CWE (e categoria de vulnerabilidade), período de publicação, ecossistema (GitHub/WordPress/npm/Packagist), stars e tamanho do repositório, faixa de downloads, linguagem, e flags: tem exploit, tem repositório, tem commit de correção, tem template Nuclei, está no KEV (CISA), template pendente (comunidade), tem faixa de versão e tem comparação de versões (link `compare` validado entre a tag anterior e a corrigida; o detalhe da CVE mostra as faixas e os links com o selo da evidência). Também há filtro por faixa de EPSS (probabilidade de exploração) e ordenação por EPSS.
 
 **Busca de repositórios:** texto, ecossistema, linguagem, stars, tamanho, downloads, instalações ativas (WordPress) e flags: tem CVEs e tem commit de correção.
 

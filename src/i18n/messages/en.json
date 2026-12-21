@@ -185,7 +185,10 @@
       "patchCommits": "Known fix commits",
       "inKev": "In KEV (CISA)",
       "kevListed": "Actively exploited",
-      "kevCatalog": "In the CISA KEV catalog"
+      "kevCatalog": "In the CISA KEV catalog",
+      "withVersionCompare": "With Compare",
+      "compareValidated": "Fix diff between releases",
+      "withVersionRanges": "{count} with version ranges"
     },
     "filters": {
       "title": "Filters",
@@ -234,7 +237,11 @@
       "period_custom": "Specific date",
       "repository": "Repository",
       "repositoryPlaceholder": "owner/repo-name",
-      "epss": "EPSS"
+      "epss": "EPSS",
+      "hasVersionRanges": "Has version ranges",
+      "hasVersionRangesHelp": "CVEs with known affected/fixed versions from the CVE List, OSV or NVD.",
+      "hasVersionCompare": "Has version compare",
+      "hasVersionCompareHelp": "CVEs with a GitHub compare link between the previous tag and the fixed tag, validated in a clone of the repository (the previous tag is an ancestor of the fixed one and there is evidence tying the CVE to the range)."
     },
     "table": {
       "cveId": "CVE ID",
@@ -247,7 +254,8 @@
       "noResults": "No results found",
       "tryDifferentFilters": "Try adjusting your filters or search term",
       "showing": "Showing {from} to {to} of {total} results",
-      "epss": "EPSS"
+      "epss": "EPSS",
+      "versionCompareBadge": "Validated version compare"
     },
     "detail": {
       "hasExploit": "Exploit",
@@ -278,7 +286,37 @@
       "more": "more",
       "copyLink": "Copy Link",
       "copied": "Copied!",
-      "epss": "EPSS"
+      "epss": "EPSS",
+      "hasVersionCompare": "Version Compare",
+      "versions": {
+        "rangesTitle": "Affected / Fixed Versions",
+        "compareTitle": "Version Compare",
+        "compareNote": "Each link compares the previous tag with the fixed tag on GitHub. The badge shows which evidence validated the pair.",
+        "confidence": {
+          "commit": "commit",
+          "osvTag": "osv-tag",
+          "mencao": "mention",
+          "estrutural": "structural"
+        },
+        "confidenceHelp": {
+          "commit": "The CVE fix commit is inside the range.",
+          "osvTag": "OSV points to this tag as the fixed release.",
+          "mencao": "A commit in the range mentions the CVE or GHSA.",
+          "estrutural": "Version rule only; no proof in the code."
+        },
+        "method": {
+          "versaoDeclarada": "declared fixed version",
+          "proximaTag": "next tag after the last affected",
+          "osvGitTag": "tag of the commit given by OSV",
+          "tagContains": "first tag containing the fix commit"
+        },
+        "fixedIn": "Patched",
+        "introduced": "Introduced",
+        "lastAffected": "Last affected",
+        "source": "Source",
+        "introducedEmpty": "Since the first version or unknown",
+        "commitsTitle": "Commits (GIT ranges: the bounds are commits, not versions)"
+      }
     }
   },
   "repositories": {

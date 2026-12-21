@@ -63,6 +63,8 @@ function SearchPageContentInner() {
     totalRepos: number;
     withExploit: number;
     withCommit: number;
+    withVersionRanges: number;
+    withVersionCompare: number;
     inKev: number;
     epss: EpssCounts;
   }>({
@@ -70,6 +72,8 @@ function SearchPageContentInner() {
     totalRepos: 0,
     withExploit: 0,
     withCommit: 0,
+    withVersionRanges: 0,
+    withVersionCompare: 0,
     inKev: 0,
     epss: { 'very-low': 0, low: 0, moderate: 0, high: 0, critical: 0 }
   });

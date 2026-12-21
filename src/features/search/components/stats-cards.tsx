@@ -7,6 +7,7 @@ import {
   IconBrandGithub,
   IconSkull,
   IconGitCommit,
+  IconGitCompare,
   IconTrendingUp,
   IconShieldExclamation
 } from '@tabler/icons-react';
@@ -16,7 +17,6 @@ import {
   CardTitle,
   CardDescription,
   CardAction,
-  CardContent,
   CardFooter
 } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
@@ -33,6 +33,8 @@ interface StatsCardsProps {
     totalRepos: number;
     withExploit: number;
     withCommit: number;
+    withVersionRanges: number;
+    withVersionCompare: number;
     inKev: number;
     epss: EpssCounts;
   };
@@ -52,6 +54,10 @@ export function StatsCards({ stats }: StatsCardsProps) {
   const commitPercent =
     stats.totalCVEs > 0
       ? ((stats.withCommit / stats.totalCVEs) * 100).toFixed(1)
+      : '0';
+  const comparePercent =
+    stats.totalCVEs > 0
+      ? ((stats.withVersionCompare / stats.totalCVEs) * 100).toFixed(1)
       : '0';
   const kevPercent =
     stats.totalCVEs > 0
@@ -78,10 +84,10 @@ export function StatsCards({ stats }: StatsCardsProps) {
 
   return (
     <div
-      className='*:data-[slot=card]:from-primary/5 *:data-[slot=card]:to-card dark:*:data-[slot=card]:bg-card grid grid-cols-2 gap-3 *:data-[slot=card]:bg-gradient-to-t *:data-[slot=card]:shadow-xs sm:gap-4 lg:grid-cols-3 xl:grid-cols-6'
+      className='*:data-[slot=card]:from-primary/5 *:data-[slot=card]:to-card dark:*:data-[slot=card]:bg-card grid grid-cols-2 gap-3 *:data-[slot=card]:bg-gradient-to-t *:data-[slot=card]:shadow-xs sm:gap-4 lg:grid-cols-12'
       data-tour='cve-stats'
     >
-      <Card className='@container/card'>
+      <Card className='@container/card lg:col-span-3'>
         <CardHeader className='p-4 pb-2 sm:p-6 sm:pb-2'>
           <CardDescription className='text-xs sm:text-sm'>
             {t('totalCVEs')}
@@ -105,7 +111,7 @@ export function StatsCards({ stats }: StatsCardsProps) {
         </CardFooter>
       </Card>
 
-      <Card className='@container/card'>
+      <Card className='@container/card lg:col-span-3'>
         <CardHeader className='p-4 pb-2 sm:p-6 sm:pb-2'>
           <CardDescription className='text-xs sm:text-sm'>
             {t('repositories')}
@@ -129,7 +135,7 @@ export function StatsCards({ stats }: StatsCardsProps) {
         </CardFooter>
       </Card>
 
-      <Card className='@container/card'>
+      <Card className='@container/card lg:col-span-3'>
         <CardHeader className='p-4 pb-2 sm:p-6 sm:pb-2'>
           <CardDescription className='text-xs sm:text-sm'>
             {t('withExploit')}
@@ -157,7 +163,7 @@ export function StatsCards({ stats }: StatsCardsProps) {
         </CardFooter>
       </Card>
 
-      <Card className='@container/card'>
+      <Card className='@container/card lg:col-span-3'>
         <CardHeader className='p-4 pb-2 sm:p-6 sm:pb-2'>
           <CardDescription className='text-xs sm:text-sm'>
             {t('withCommitFix')}
@@ -186,7 +192,37 @@ export function StatsCards({ stats }: StatsCardsProps) {
         </CardFooter>
       </Card>
 
-      <Card className='@container/card'>
+      <Card className='@container/card lg:col-span-4 lg:gap-2 lg:py-2'>
+        <CardHeader className='p-4 pb-2 sm:p-6 sm:pb-2'>
+          <CardDescription className='text-xs sm:text-sm'>
+            {t('withVersionCompare')}
+          </CardDescription>
+          <CardTitle className='text-xl font-semibold tabular-nums sm:text-2xl @[250px]/card:text-3xl'>
+            {nf.format(stats.withVersionCompare)}
+          </CardTitle>
+          <CardAction>
+            <Badge
+              variant='outline'
+              className='border-violet-500/50 text-xs text-violet-500'
+            >
+              {comparePercent}%
+            </Badge>
+          </CardAction>
+        </CardHeader>
+        <CardFooter className='flex-col items-start gap-1 p-4 pt-0 text-xs sm:gap-1.5 sm:p-6 sm:pt-0 sm:text-sm'>
+          <div className='line-clamp-1 flex gap-2 font-medium text-violet-500'>
+            <IconGitCompare className='size-3 sm:size-4' />
+            {t('compareValidated')}
+          </div>
+          <div className='text-muted-foreground hidden sm:block'>
+            {t('withVersionRanges', {
+              count: nf.format(stats.withVersionRanges)
+            })}
+          </div>
+        </CardFooter>
+      </Card>
+
+      <Card className='@container/card lg:col-span-4 lg:gap-2 lg:py-2'>
         <CardHeader className='p-4 pb-2 sm:p-6 sm:pb-2'>
           <CardDescription className='text-xs sm:text-sm'>
             {t('inKev')}
@@ -214,7 +250,7 @@ export function StatsCards({ stats }: StatsCardsProps) {
         </CardFooter>
       </Card>
 
-      <Card className='@container/card'>
+      <Card className='@container/card lg:col-span-4 lg:gap-2 lg:py-2'>
         <CardHeader className='p-4 pb-2 sm:p-6 sm:pb-2'>
           <CardDescription className='text-xs sm:text-sm'>
             {tEpss('distribution')}
@@ -231,15 +267,14 @@ export function StatsCards({ stats }: StatsCardsProps) {
             </Badge>
           </CardAction>
         </CardHeader>
-        <CardContent className='px-4 pb-2 sm:px-6'>
+        <CardFooter className='flex-col items-start gap-1 p-4 pt-0 text-xs sm:gap-1.5 sm:p-6 sm:pt-0 sm:text-sm'>
           <EpssDistribution
+            className='mb-1'
             counts={stats.epss}
             locale={locale}
             levelLabels={epssLevelLabels}
             onSelect={(level) => router.push(`/dashboard/search?epss=${level}`)}
           />
-        </CardContent>
-        <CardFooter className='flex-col items-start gap-1 p-4 pt-0 text-xs sm:gap-1.5 sm:p-6 sm:pt-0 sm:text-sm'>
           <div className='line-clamp-1 flex gap-2 font-medium text-rose-500'>
             <IconTrendingUp className='size-3 sm:size-4' />
             {tEpss('realChance')}

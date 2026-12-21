@@ -185,7 +185,10 @@
       "patchCommits": "Commits de correção conhecidos",
       "inKev": "No KEV (CISA)",
       "kevListed": "Exploração ativa",
-      "kevCatalog": "No catálogo CISA KEV"
+      "kevCatalog": "No catálogo CISA KEV",
+      "withVersionCompare": "Com Comparação",
+      "compareValidated": "Diff da correção entre versões",
+      "withVersionRanges": "{count} com faixa de versão"
     },
     "filters": {
       "title": "Filtros",
@@ -234,7 +237,11 @@
       "period_custom": "Data específica",
       "repository": "Repositório",
       "repositoryPlaceholder": "owner/repo-name",
-      "epss": "EPSS"
+      "epss": "EPSS",
+      "hasVersionRanges": "Com faixa de versão",
+      "hasVersionRangesHelp": "CVEs com versões afetadas/corrigidas conhecidas, vindas do CVE List, do OSV ou do NVD.",
+      "hasVersionCompare": "Com comparação de versões",
+      "hasVersionCompareHelp": "CVEs com link de comparação no GitHub entre a tag anterior e a tag corrigida, validado num clone do repositório (a tag anterior é ancestral da corrigida e há evidência ligando a CVE ao intervalo)."
     },
     "table": {
       "cveId": "CVE ID",
@@ -247,7 +254,8 @@
       "noResults": "Nenhum resultado encontrado",
       "tryDifferentFilters": "Tente ajustar os filtros ou termo de busca",
       "showing": "Mostrando {from} até {to} de {total} resultados",
-      "epss": "EPSS"
+      "epss": "EPSS",
+      "versionCompareBadge": "Comparação de versões validada"
     },
     "detail": {
       "hasExploit": "Exploit",
@@ -278,7 +286,37 @@
       "more": "mais",
       "copyLink": "Copiar Link",
       "copied": "Copiado!",
-      "epss": "EPSS"
+      "epss": "EPSS",
+      "hasVersionCompare": "Comparação de Versões",
+      "versions": {
+        "rangesTitle": "Versões Afetadas / Corrigidas",
+        "compareTitle": "Comparação de Versões",
+        "compareNote": "Cada link compara a tag anterior com a tag corrigida no GitHub. O selo diz qual evidência validou o par.",
+        "confidence": {
+          "commit": "commit",
+          "osvTag": "osv-tag",
+          "mencao": "menção",
+          "estrutural": "estrutural"
+        },
+        "confidenceHelp": {
+          "commit": "O commit de correção da CVE está dentro do intervalo.",
+          "osvTag": "O OSV aponta esta tag como a release corrigida.",
+          "mencao": "Um commit do intervalo cita a CVE ou o GHSA.",
+          "estrutural": "Só a regra de versões; não há prova no código."
+        },
+        "method": {
+          "versaoDeclarada": "versão corrigida declarada",
+          "proximaTag": "próxima tag depois da última afetada",
+          "osvGitTag": "tag do commit indicado pelo OSV",
+          "tagContains": "primeira tag que contém o commit de correção"
+        },
+        "fixedIn": "Corrigida",
+        "introduced": "Introduzida",
+        "lastAffected": "Última afetada",
+        "source": "Fonte",
+        "introducedEmpty": "Desde a primeira versão ou desconhecida",
+        "commitsTitle": "Commits (faixas GIT: os limites são commits, não versões)"
+      }
     }
   },
   "repositories": {

@@ -142,6 +142,8 @@ export function FiltersPanel({
         | 'hasExploit'
         | 'hasRepository'
         | 'hasCommitFix'
+        | 'hasVersionRanges'
+        | 'hasVersionCompare'
         | 'hasNuclei'
         | 'hasKev'
         | 'hasMissingTemplate',
@@ -475,6 +477,26 @@ export function FiltersPanel({
                 />
               </div>
               <div className='flex items-center justify-between'>
+                <div className='flex items-center gap-1.5'>
+                  <span className='text-sm'>{t('hasVersionRanges')}</span>
+                  <FilterHelp text={t('hasVersionRangesHelp')} />
+                </div>
+                <TriStateSwitch
+                  value={filters.hasVersionRanges}
+                  onChange={(v) => handleBooleanFilter('hasVersionRanges', v)}
+                />
+              </div>
+              <div className='flex items-center justify-between'>
+                <div className='flex items-center gap-1.5'>
+                  <span className='text-sm'>{t('hasVersionCompare')}</span>
+                  <FilterHelp text={t('hasVersionCompareHelp')} />
+                </div>
+                <TriStateSwitch
+                  value={filters.hasVersionCompare}
+                  onChange={(v) => handleBooleanFilter('hasVersionCompare', v)}
+                />
+              </div>
+              <div className='flex items-center justify-between'>
                 <span className='text-sm'>{t('hasNuclei')}</span>
                 <TriStateSwitch
                   value={filters.hasNuclei}
@@ -765,6 +787,8 @@ function countActiveFilters(filters: SearchFilters): number {
   if (filters.hasExploit !== null) count++;
   if (filters.hasRepository !== null) count++;
   if (filters.hasCommitFix !== null) count++;
+  if (filters.hasVersionRanges !== null) count++;
+  if (filters.hasVersionCompare !== null) count++;
   if (filters.hasNuclei !== null) count++;
   if (filters.hasKev !== null) count++;
   if (filters.hasMissingTemplate !== null) count++;

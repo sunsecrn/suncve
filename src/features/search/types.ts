@@ -23,8 +23,8 @@ export interface CVE {
   epss: number | null; // EPSS probability [0-1]
   epss_percentile: number | null; // EPSS percentile [0-1]
   epss_date: string | null; // score_date do arquivo EPSS (YYYY-MM-DD)
-  // Versões afetadas/corrigidas e comparação entre tags (Fase 0: estrutura,
-  // ainda sem coleta). Formato em scripts/version_data.py.
+  // Versões afetadas/corrigidas e comparação entre tags validada (fases 1–4).
+  // Formato em scripts/version_data.py.
   exists_version_ranges: boolean;
   list_version_ranges: string | null; // JSON string (array of VersionRange)
   exists_version_compare: boolean;
@@ -60,11 +60,32 @@ export interface VersionRange {
 }
 
 // Item de cves.list_version_compare: link de comparação entre duas tags.
+// method: como a tag corrigida foi achada; confidence: a evidência que validou
+// o par (ver CONFIDENCES em scripts/version_data.py).
+export type VersionCompareMethod =
+  | 'osv-git-tag'
+  | 'versao-declarada'
+  | 'proxima-tag'
+  | 'tag-contains';
+export type VersionCompareConfidence =
+  | 'commit'
+  | 'osv-tag'
+  | 'mencao'
+  | 'estrutural';
+
 export interface VersionCompare {
   url: string; // https://github.com/<owner>/<repo>/compare/<a>...<b>
-  method: 'osv-git-tag' | 'versao-declarada' | 'proxima-tag' | 'tag-contains';
-  confidence: 'validada' | 'alta' | 'media' | 'baixa';
+  method: VersionCompareMethod;
+  confidence: VersionCompareConfidence;
 }
+
+// Da evidência mais forte para a mais fraca (mesma ordem de version_data.py).
+export const COMPARE_CONFIDENCE_ORDER: readonly VersionCompareConfidence[] = [
+  'commit',
+  'osv-tag',
+  'mencao',
+  'estrutural'
+];
 
 export interface CVEScore {
   id: number;
@@ -268,6 +289,8 @@ export interface SearchFilters {
   hasExploit: boolean | null;
   hasRepository: boolean | null;
   hasCommitFix: boolean | null;
+  hasVersionRanges: boolean | null;
+  hasVersionCompare: boolean | null;
   hasNuclei: boolean | null;
   hasKev: boolean | null;
   hasMissingTemplate: boolean | null;
@@ -296,6 +319,8 @@ export const defaultFilters: SearchFilters = {
   hasExploit: null,
   hasRepository: null,
   hasCommitFix: null,
+  hasVersionRanges: null,
+  hasVersionCompare: null,
   hasNuclei: null,
   hasKev: null,
   hasMissingTemplate: null,
@@ -340,6 +365,8 @@ export interface CVESearchResult {
   date_updated: string | null;
   exists_exploit: boolean;
   exists_commit: boolean;
+  exists_version_ranges: boolean;
+  exists_version_compare: boolean;
   exists_nuclei: boolean;
   in_kev: boolean;
   kev_date_added: string | null;
