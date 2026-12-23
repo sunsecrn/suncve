@@ -1,6 +1,6 @@
 // Parse a flat record of request params (HTTP query string OR MCP tool
 // arguments) into the strongly-typed filter/sort objects. URL keys match
-// src/features/search/hooks/use-search-params.ts exactly, with `nuclei` added.
+// src/features/search/hooks/use-search-params.ts exactly.
 
 import {
   defaultFilters,
@@ -50,7 +50,7 @@ function triBool(rec: ParamRecord, key: string): boolean | null {
 }
 
 /** Comma-separated list OR native array -> string[]. */
-function csv(rec: ParamRecord, key: string): string[] {
+export function csv(rec: ParamRecord, key: string): string[] {
   const v = rec[key];
   if (v === undefined || v === null) return [];
   if (Array.isArray(v)) return v.map(String).filter(Boolean);
@@ -76,6 +76,7 @@ const CVE_SORT_FIELDS: SortField[] = [
   'date_published',
   'date_updated',
   'score',
+  'epss',
   'stars',
   'created_repository',
   'updated_repository'
@@ -122,7 +123,11 @@ export function parseCveFilters(rec: ParamRecord): SearchFilters {
     hasExploit: triBool(rec, 'exploit'),
     hasRepository: triBool(rec, 'repo'),
     hasCommitFix: triBool(rec, 'commit'),
+    hasVersionRanges: triBool(rec, 'versions'),
+    hasVersionCompare: triBool(rec, 'compare'),
     hasNuclei: triBool(rec, 'nuclei'),
+    hasKev: triBool(rec, 'kev'),
+    hasMissingTemplate: triBool(rec, 'missing'),
     languages: csv(rec, 'lang'),
     starsMin: num(rec, 'starsMin'),
     starsMax: num(rec, 'starsMax'),

@@ -19,6 +19,7 @@ import {
   parseRepoSort,
   parsePage,
   parsePageSize,
+  csv,
   type ParamRecord
 } from './params.js';
 
@@ -46,6 +47,25 @@ const CVE_FILTER_PROPS = {
   nuclei: {
     type: 'boolean',
     description: 'Only CVEs with/without a related Nuclei template'
+  },
+  missing: {
+    type: 'boolean',
+    description:
+      'Only CVEs flagged as missing a Nuclei template (exploitable, no template yet) or not'
+  },
+  kev: {
+    type: 'boolean',
+    description: 'Only CVEs in / not in the CISA KEV catalog'
+  },
+  versions: {
+    type: 'boolean',
+    description:
+      'Only CVEs with/without an affected/fixed version range (version_ranges with a fixed or last_affected version)'
+  },
+  compare: {
+    type: 'boolean',
+    description:
+      'Only CVEs with/without a validated GitHub compare link between the last vulnerable and the fixed tag'
   },
   ecosystem: { type: 'string', description: 'github | wordpress | npm | packagist' },
   lang: { type: 'string', description: 'Comma-separated repo languages' },
@@ -99,17 +119,35 @@ const TOOLS: Tool[] = [
   {
     name: 'search_cves',
     description:
-      'Search/filter CVEs with the full filter set (severity, CVSS, CWE, exploit, nuclei, ecosystem, dates, repo attributes). Paginated.',
+      'Search/filter CVEs with the full filter set (severity, CVSS, EPSS, CWE, exploit, nuclei, KEV, version ranges, validated tag compare, ecosystem, dates, repo attributes). Each row carries exists_* / in_kev flags. Paginated.',
     inputSchema: { type: 'object', properties: CVE_FILTER_PROPS }
   },
   {
     name: 'get_cve',
     description:
-      'Get a full CVE record: scores, CWEs, affected products, linked repositories, references, exploits, fix commits, and related Nuclei templates.',
+      'Get a full CVE record: scores, CWEs, affected products, linked repositories, references, exploits, fix commits, related Nuclei templates, version_ranges (introduced inclusive / fixed exclusive / last_affected inclusive, per source: cvelist, osv-*, nvd...) and version_compare (GitHub compare URL between the vulnerable and fixed tag; confidence = evidence that validated the pair, strongest first: commit > osv-tag > mencao > estrutural).',
     inputSchema: {
       type: 'object',
       properties: { cve_id: { type: 'string', description: 'e.g. CVE-2021-44228' } },
       required: ['cve_id']
+    }
+  },
+  {
+    name: 'check_version_affected',
+    description:
+      'Best-effort check whether a given version (e.g. "3.0.1", "v2.4.0-rc1", "1.1.1w") is affected by a CVE, using its version_ranges. Returns verdict (affected | not_affected | unknown), the matched/unmatched/skipped ranges with their sources, fixed_versions to upgrade to, sources_disagree, and the validated compare links. Ranges carry no package name: sources like osv-rustsec / osv-bit may describe downstream packages (a Rust crate, a Bitnami image) with their own numbering, so pass source (e.g. "cvelist", "nvd", "osv-ghsa"; "osv" matches every osv-*) to restrict to the product you mean. available_sources lists what exists. GIT (hash) ranges are skipped.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cve_id: { type: 'string', description: 'e.g. CVE-2022-0778' },
+        version: { type: 'string', description: 'Version or tag to check, e.g. 3.0.1' },
+        source: {
+          type: 'string',
+          description:
+            'Optional comma-separated range sources to use (exact or prefix: cvelist, nvd, osv, osv-ghsa...). Default: all.'
+        }
+      },
+      required: ['cve_id', 'version']
     }
   },
   {
@@ -142,7 +180,7 @@ const TOOLS: Tool[] = [
   {
     name: 'cve_stats',
     description:
-      'Global CVE stats, or filtered stats when any CVE filter is provided (totalCVEs, withExploit, withCommit, totalRepos).',
+      'Global CVE stats, or filtered stats when any CVE filter is provided (totalCVEs, withExploit, withCommit, withVersionRanges, withVersionCompare, inKev, EPSS buckets, totalRepos).',
     inputSchema: { type: 'object', properties: CVE_FILTER_PROPS }
   },
   {
@@ -227,6 +265,16 @@ function dispatch(name: string, args: ParamRecord): unknown {
       const detail = q.getCVEDetails(String(args.cve_id ?? ''));
       return detail ?? { error: 'CVE not found' };
     }
+    case 'check_version_affected': {
+      const version = String(args.version ?? '').trim();
+      if (!version) throw new Error('version is required');
+      const res = q.checkVersionAffected(
+        String(args.cve_id ?? ''),
+        version,
+        csv(args, 'source')
+      );
+      return res ?? { error: 'CVE not found' };
+    }
     case 'search_repositories':
       return q.searchRepositories(
         parseRepoFilters(args),
@@ -276,7 +324,7 @@ function dispatch(name: string, args: ParamRecord): unknown {
 }
 
 const server = new Server(
-  { name: 'suncve-local-mcp', version: '1.0.0' },
+  { name: 'suncve-local-mcp', version: '1.1.0' },
   { capabilities: { tools: {} } }
 );
 

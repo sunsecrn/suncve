@@ -24,7 +24,11 @@ export interface SearchFilters {
   hasExploit: boolean | null;
   hasRepository: boolean | null;
   hasCommitFix: boolean | null;
+  hasVersionRanges: boolean | null;
+  hasVersionCompare: boolean | null;
   hasNuclei: boolean | null;
+  hasKev: boolean | null;
+  hasMissingTemplate: boolean | null;
   languages: string[];
   starsMin: number | null;
   starsMax: number | null;
@@ -49,7 +53,11 @@ export const defaultFilters: SearchFilters = {
   hasExploit: null,
   hasRepository: null,
   hasCommitFix: null,
+  hasVersionRanges: null,
+  hasVersionCompare: null,
   hasNuclei: null,
+  hasKev: null,
+  hasMissingTemplate: null,
   languages: [],
   starsMin: null,
   starsMax: null,
@@ -90,6 +98,10 @@ export interface CVESearchResult {
   exists_exploit: boolean;
   exists_commit: boolean;
   exists_nuclei: boolean;
+  exists_version_ranges: boolean;
+  exists_version_compare: boolean;
+  in_kev: boolean;
+  missing_nuclei_template: boolean;
   max_score: number | null;
   severity: Severity;
   epss: number | null;
@@ -202,10 +214,36 @@ export interface VersionRange {
   source: string;
 }
 
+/** Como a fase 4 achou a tag corrigida (head do par). */
+export type VersionCompareMethod =
+  | 'osv-git-tag'
+  | 'versao-declarada'
+  | 'proxima-tag'
+  | 'tag-contains';
+
+/**
+ * Evidência que validou o par (CONFIDENCES em scripts/version_data.py):
+ * commit de correção no intervalo, hash OSV = commit da tag, menção à CVE numa
+ * mensagem de commit do intervalo, ou só estrutura (tags vizinhas, ancestral).
+ */
+export type VersionCompareConfidence =
+  | 'commit'
+  | 'osv-tag'
+  | 'mencao'
+  | 'estrutural';
+
+/** Da evidência mais forte para a mais fraca. */
+export const COMPARE_CONFIDENCE_ORDER: readonly VersionCompareConfidence[] = [
+  'commit',
+  'osv-tag',
+  'mencao',
+  'estrutural'
+];
+
 /** Item de cves.list_version_compare: link de comparação entre duas tags. */
 export interface VersionCompare {
   /** https://github.com/<owner>/<repo>/compare/<a>...<b> */
   url: string;
-  method: 'osv-git-tag' | 'versao-declarada' | 'proxima-tag' | 'tag-contains';
-  confidence: 'validada' | 'alta' | 'media' | 'baixa';
+  method: VersionCompareMethod;
+  confidence: VersionCompareConfidence;
 }

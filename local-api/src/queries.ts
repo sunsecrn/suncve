@@ -3,13 +3,14 @@
 //   - src/lib/sqlite/use-cve-search.ts
 //   - src/lib/sqlite/use-repository-search.ts
 //   - src/lib/sqlite/use-dashboard-stats.ts
-// Same params -> same SQL, so results match the UI. Additions: the tri-state
-// `hasNuclei` filter and the parsed `nuclei` array in CVE detail.
+// Same params -> same SQL, so results match the UI. Additions: the parsed
+// `nuclei` / `version_*` arrays in CVE detail and checkVersionAffected.
 
 import type { Db } from './db.js';
 import { getSeverityFromScore } from './severity.js';
 import { EPSS_LEVEL_RANGE } from './epss.js';
 import { getCWEsFromCategory } from './cwe-data.js';
+import { checkVersionAgainstRanges } from './version-match.js';
 import type {
   SearchFilters,
   SortConfig,
@@ -45,6 +46,9 @@ export class SunCveQueries {
   private readonly hasNucleiCol: boolean;
   private readonly hasEpssCol: boolean;
   private readonly hasVersionCols: boolean;
+  private readonly hasVersionFlagCols: boolean;
+  private readonly hasKevCol: boolean;
+  private readonly hasMissingCol: boolean;
 
   constructor(private readonly db: Db) {
     this.hasNucleiCol = db.hasColumn('cves', 'exists_nuclei');
@@ -53,6 +57,34 @@ export class SunCveQueries {
     this.hasVersionCols =
       db.hasColumn('cves', 'list_version_ranges') &&
       db.hasColumn('cves', 'list_version_compare');
+    this.hasVersionFlagCols =
+      db.hasColumn('cves', 'exists_version_ranges') &&
+      db.hasColumn('cves', 'exists_version_compare');
+    this.hasKevCol = db.hasColumn('cves', 'in_kev');
+    this.hasMissingCol = db.hasColumn('cves', 'missing_nuclei_template');
+  }
+
+  /**
+   * Filtro tri-state sobre uma coluna 0/1 de cves. Em snapshot sem a coluna,
+   * "sim" não casa nada e "não" casa tudo (como o filtro de nuclei).
+   */
+  private flagCondition(
+    present: boolean,
+    col: string,
+    value: boolean,
+    conditions: string[],
+    params: Params
+  ): void {
+    if (!present) {
+      conditions.push(value ? '1 = 0' : '1 = 1');
+      return;
+    }
+    conditions.push(`c.${col} = ?`);
+    params.push(value ? 1 : 0);
+  }
+
+  private flagSelect(present: boolean, col: string): string {
+    return present ? `c.${col}` : `0 AS ${col}`;
   }
 
   private repoCol(name: string, expr = 'r'): string {
@@ -194,6 +226,18 @@ export class SunCveQueries {
       } else {
         conditions.push(filters.hasNuclei ? '1 = 0' : '1 = 1');
       }
+    }
+
+    // Faixas de versão e comparação validada entre tags (fases 1–4), KEV e
+    // template Nuclei faltando: mesmas condições de use-cve-search.ts.
+    const flags: [boolean | null, boolean, string][] = [
+      [filters.hasVersionRanges, this.hasVersionFlagCols, 'exists_version_ranges'],
+      [filters.hasVersionCompare, this.hasVersionFlagCols, 'exists_version_compare'],
+      [filters.hasKev, this.hasKevCol, 'in_kev'],
+      [filters.hasMissingTemplate, this.hasMissingCol, 'missing_nuclei_template']
+    ];
+    for (const [value, present, col] of flags) {
+      if (value !== null) this.flagCondition(present, col, value, conditions, params);
     }
 
     if (filters.ecosystem && this.db.hasColumn('repositories', 'ecosystem')) {
@@ -405,6 +449,10 @@ export class SunCveQueries {
       SELECT
         c.cve_id, c.title, c.description, c.date_published, c.date_updated,
         c.exists_exploit, c.exists_commit, ${nucleiSelect},
+        ${this.flagSelect(this.hasVersionFlagCols, 'exists_version_ranges')},
+        ${this.flagSelect(this.hasVersionFlagCols, 'exists_version_compare')},
+        ${this.flagSelect(this.hasKevCol, 'in_kev')},
+        ${this.flagSelect(this.hasMissingCol, 'missing_nuclei_template')},
         ${epssSelect},
         COALESCE(s.max_score, 0) as max_score,
         cw.cwe_list, a.vendor_list, a.product_list,
@@ -440,6 +488,10 @@ export class SunCveQueries {
         exists_exploit: Boolean(row.exists_exploit),
         exists_commit: Boolean(row.exists_commit),
         exists_nuclei: Boolean(row.exists_nuclei),
+        exists_version_ranges: Boolean(row.exists_version_ranges),
+        exists_version_compare: Boolean(row.exists_version_compare),
+        in_kev: Boolean(row.in_kev),
+        missing_nuclei_template: Boolean(row.missing_nuclei_template),
         max_score: max,
         severity: getSeverityFromScore(max),
         epss: row.epss == null ? null : Number(row.epss),
@@ -562,6 +614,8 @@ export class SunCveQueries {
       totalCVEs: number;
       withExploit: number;
       withCommit: number;
+      withVersionRanges: number;
+      withVersionCompare: number;
       totalRepos: number;
       inKev: number;
       epssCritical: number;
@@ -574,7 +628,9 @@ export class SunCveQueries {
         (SELECT COUNT(*) FROM cves) as totalCVEs,
         (SELECT COUNT(*) FROM cves WHERE exists_exploit = 1) as withExploit,
         (SELECT COUNT(*) FROM cves WHERE exists_commit = 1) as withCommit,
-        (SELECT COUNT(*) FROM cves WHERE in_kev = 1) as inKev,
+        ${this.hasVersionFlagCols ? '(SELECT COUNT(*) FROM cves WHERE exists_version_ranges = 1)' : '0'} as withVersionRanges,
+        ${this.hasVersionFlagCols ? '(SELECT COUNT(*) FROM cves WHERE exists_version_compare = 1)' : '0'} as withVersionCompare,
+        ${this.hasKevCol ? '(SELECT COUNT(*) FROM cves WHERE in_kev = 1)' : '0'} as inKev,
         ${this.epssBucketsSelect('sub')},
         (SELECT COUNT(*) FROM repositories) as totalRepos`
     );
@@ -583,6 +639,8 @@ export class SunCveQueries {
       totalRepos: s?.totalRepos ?? 0,
       withExploit: s?.withExploit ?? 0,
       withCommit: s?.withCommit ?? 0,
+      withVersionRanges: s?.withVersionRanges ?? 0,
+      withVersionCompare: s?.withVersionCompare ?? 0,
       inKev: s?.inKev ?? 0,
       epss: {
         'very-low': s?.epssVeryLow ?? 0,
@@ -600,6 +658,8 @@ export class SunCveQueries {
       totalCVEs: number;
       withExploit: number;
       withCommit: number;
+      withVersionRanges: number;
+      withVersionCompare: number;
       totalRepos: number;
       epssCritical: number;
       epssHigh: number;
@@ -609,12 +669,18 @@ export class SunCveQueries {
       inKev: number;
     }>(
       `WITH filtered_cves AS (
-        SELECT c.cve_id, c.exists_exploit, c.exists_commit, c.in_kev${this.hasEpssCol ? ', c.epss' : ''} FROM cves c ${where}
+        SELECT c.cve_id, c.exists_exploit, c.exists_commit,
+          ${this.flagSelect(this.hasKevCol, 'in_kev')},
+          ${this.flagSelect(this.hasVersionFlagCols, 'exists_version_ranges')},
+          ${this.flagSelect(this.hasVersionFlagCols, 'exists_version_compare')}${this.hasEpssCol ? ', c.epss' : ''}
+        FROM cves c ${where}
       )
       SELECT
         COUNT(*) as totalCVEs,
         SUM(CASE WHEN exists_exploit = 1 THEN 1 ELSE 0 END) as withExploit,
         SUM(CASE WHEN exists_commit = 1 THEN 1 ELSE 0 END) as withCommit,
+        SUM(CASE WHEN exists_version_ranges = 1 THEN 1 ELSE 0 END) as withVersionRanges,
+        SUM(CASE WHEN exists_version_compare = 1 THEN 1 ELSE 0 END) as withVersionCompare,
         SUM(CASE WHEN in_kev = 1 THEN 1 ELSE 0 END) as inKev,
         ${this.epssBucketsSelect('agg')},
         (SELECT COUNT(DISTINCT r.fullpath)
@@ -629,6 +695,8 @@ export class SunCveQueries {
       totalRepos: s?.totalRepos ?? 0,
       withExploit: s?.withExploit ?? 0,
       withCommit: s?.withCommit ?? 0,
+      withVersionRanges: s?.withVersionRanges ?? 0,
+      withVersionCompare: s?.withVersionCompare ?? 0,
       inKev: s?.inKev ?? 0,
       epss: {
         'very-low': s?.epssVeryLow ?? 0,
@@ -1127,6 +1195,33 @@ export class SunCveQueries {
        WHERE c.date_published >= date('now', '${sqlPeriod}')
        GROUP BY cw.cwe_id ORDER BY count DESC LIMIT ?`,
       [limit]
+    );
+  }
+
+  /**
+   * "A versão X é afetada?" para uma CVE, sobre list_version_ranges.
+   * null se a CVE não existe. Veja version-match.ts.
+   */
+  checkVersionAffected(cveId: string, version: string, sources: string[] = []) {
+    if (!this.hasVersionCols) {
+      const exists = this.db.get(`SELECT 1 FROM cves WHERE cve_id = ?`, [cveId]);
+      if (!exists) return null;
+      return checkVersionAgainstRanges(cveId, version, [], [], sources);
+    }
+    const row = this.db.get<{
+      list_version_ranges: string | null;
+      list_version_compare: string | null;
+    }>(
+      `SELECT list_version_ranges, list_version_compare FROM cves WHERE cve_id = ?`,
+      [cveId]
+    );
+    if (!row) return null;
+    return checkVersionAgainstRanges(
+      cveId,
+      version,
+      parseJsonArray(row.list_version_ranges) as VersionRange[],
+      parseJsonArray(row.list_version_compare) as VersionCompare[],
+      sources
     );
   }
 

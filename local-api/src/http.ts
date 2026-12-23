@@ -12,7 +12,8 @@ import {
   parseRepoFilters,
   parseRepoSort,
   parsePage,
-  parsePageSize
+  parsePageSize,
+  csv
 } from './params.js';
 
 const db = openDb();
@@ -40,6 +41,7 @@ app.get('/', (c) =>
       '/api/health',
       '/api/cves',
       '/api/cves/:cveId',
+      '/api/cves/:cveId/check-version?version=&source=',
       '/api/cves/stats',
       '/api/cves/filter-options',
       '/api/repositories',
@@ -79,6 +81,18 @@ app.get('/api/cves/stats', (c) => {
 });
 
 app.get('/api/cves/filter-options', (c) => c.json(q.getFilterOptions()));
+
+app.get('/api/cves/:cveId/check-version', (c) => {
+  const version = (c.req.query('version') ?? '').trim();
+  if (!version) return c.json({ error: 'version query param is required' }, 400);
+  const res = q.checkVersionAffected(
+    c.req.param('cveId'),
+    version,
+    csv(c.req.query(), 'source')
+  );
+  if (!res) return c.json({ error: 'CVE not found' }, 404);
+  return c.json(res);
+});
 
 app.get('/api/cves/:cveId', (c) => {
   const detail = q.getCVEDetails(c.req.param('cveId'));
